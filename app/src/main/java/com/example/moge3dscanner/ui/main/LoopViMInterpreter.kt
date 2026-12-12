@@ -96,6 +96,7 @@ object LoopViMInterpreter {
         context: Context,
         orientedLandscapeFrames: List<Bitmap>,
         numSteps: Int = 16,
+        preferredAccelerator: InferenceAccelerator = ThermalCalibrationManager.getPreferredAccelerator(context),
         onProgress: (status: String, fraction: Float) -> Unit = { _, _ -> },
     ): LoopViMInferenceResult {
         val sCount = orientedLandscapeFrames.size
@@ -162,7 +163,7 @@ object LoopViMInterpreter {
         // ---------------------------------------------------------------------
         val tEnc0 = System.currentTimeMillis()
         val x0 = FloatArray(sCount * nTokens * dim)
-        val encAccel = runWithShardInterpreter(File(dir, FILE_ENCODER)) { interp, _ ->
+        val encAccel = runWithShardInterpreter(File(dir, FILE_ENCODER), preferredAccelerator) { interp, _ ->
             val imgBuf = ByteBuffer.allocateDirect(h * w * 3 * 4).order(ByteOrder.nativeOrder())
             val outBuf = ByteBuffer.allocateDirect(nPatches * dim * 4).order(ByteOrder.nativeOrder())
             val patchTokens = FloatArray(nPatches * dim)
@@ -200,7 +201,7 @@ object LoopViMInterpreter {
         // ---------------------------------------------------------------------
         val tStep0 = System.currentTimeMillis()
         val zFinal = FloatArray(sCount * nTokens * dim)
-        val stepAccel = runWithShardInterpreter(File(dir, stepFile)) { interp, _ ->
+        val stepAccel = runWithShardInterpreter(File(dir, stepFile), preferredAccelerator) { interp, _ ->
             val tokBytes = sCount * nTokens * dim * 4
             val memBytes = memLen * dim * 4
 
@@ -291,7 +292,7 @@ object LoopViMInterpreter {
         // ---------------------------------------------------------------------
         val tDec0 = System.currentTimeMillis()
         val poses = Array(sCount) { FloatArray(9) }
-        runWithShardInterpreter(File(dir, FILE_RAY_HEAD)) { interp, _ ->
+        runWithShardInterpreter(File(dir, FILE_RAY_HEAD), preferredAccelerator) { interp, _ ->
             val zBuf = ByteBuffer.allocateDirect(nTokens * dim * 4).order(ByteOrder.nativeOrder())
             val raysBuf = ByteBuffer.allocateDirect(h * w * 6 * 4).order(ByteOrder.nativeOrder())
             val poseBuf = ByteBuffer.allocateDirect(9 * 4).order(ByteOrder.nativeOrder())
@@ -337,7 +338,7 @@ object LoopViMInterpreter {
         // ---------------------------------------------------------------------
         val nPix = h * w
         val poseViews = ArrayList<ThermalGeometryEngine.LoopViMPoseView>(sCount)
-        runWithShardInterpreter(File(dir, FILE_DEPTH_HEAD)) { interp, _ ->
+        runWithShardInterpreter(File(dir, FILE_DEPTH_HEAD), preferredAccelerator) { interp, _ ->
             val zBuf = ByteBuffer.allocateDirect(nTokens * dim * 4).order(ByteOrder.nativeOrder())
             val depthBuf = ByteBuffer.allocateDirect(nPix * 4).order(ByteOrder.nativeOrder())
             val confBuf = ByteBuffer.allocateDirect(nPix * 4).order(ByteOrder.nativeOrder())
@@ -402,42 +403,49 @@ object LoopViMInterpreter {
 
     private fun runWithShardInterpreter(
         modelFile: File,
+        preferredAccelerator: InferenceAccelerator = InferenceAccelerator.CPU_XNNPACK,
         block: (Interpreter, String) -> Unit,
     ): String {
         val buf = mapFileReadOnly(modelFile)
-        var gpuSupported = false
-        var bestOpts: GpuDelegate.Options? = null
-        try {
-            CompatibilityList().use { compat ->
-                gpuSupported = compat.isDelegateSupportedOnThisDevice
-                if (gpuSupported) bestOpts = compat.bestOptionsForThisDevice
-            }
-        } catch (_: Throwable) {}
-
-        if (gpuSupported) {
-            var delegate: GpuDelegate? = null
-            var interp: Interpreter? = null
+        if (preferredAccelerator == InferenceAccelerator.GPU_OPENCL) {
+            var gpuSupported = false
+            var bestOpts: GpuDelegate.Options? = null
             try {
-                delegate = if (bestOpts != null) GpuDelegate(bestOpts) else GpuDelegate()
-                val opts = Interpreter.Options().apply { addDelegate(delegate) }
-                buf.rewind()
-                interp = Interpreter(buf, opts)
-                block(interp, "GPU")
-                return "GPU"
-            } catch (t: Throwable) {
-                Log.w(TAG, "GPU execution failed on ${modelFile.name}; falling back to CPU (${t.message})")
-            } finally {
-                try { interp?.close() } catch (_: Throwable) {}
-                try { delegate?.close() } catch (_: Throwable) {}
+                CompatibilityList().use { compat ->
+                    gpuSupported = compat.isDelegateSupportedOnThisDevice
+                    if (gpuSupported) bestOpts = compat.bestOptionsForThisDevice
+                }
+            } catch (_: Throwable) {}
+
+            if (gpuSupported) {
+                var delegate: GpuDelegate? = null
+                var interp: Interpreter? = null
+                try {
+                    delegate = if (bestOpts != null) GpuDelegate(bestOpts) else GpuDelegate()
+                    val opts = Interpreter.Options().apply { addDelegate(delegate) }
+                    buf.rewind()
+                    interp = Interpreter(buf, opts)
+                    block(interp, "GPU")
+                    return "GPU"
+                } catch (t: Throwable) {
+                    Log.w(TAG, "GPU execution failed on ${modelFile.name}; falling back to CPU (${t.message})")
+                } finally {
+                    try { interp?.close() } catch (_: Throwable) {}
+                    try { delegate?.close() } catch (_: Throwable) {}
+                }
             }
         }
 
         buf.rewind()
-        val cpuOpts = Interpreter.Options().apply { setNumThreads(4) }
+        val numThreads = Runtime.getRuntime().availableProcessors().coerceIn(4, 6)
+        val cpuOpts = Interpreter.Options().apply {
+            setNumThreads(numThreads)
+            setUseXNNPACK(true)
+        }
         val cpuInterp = Interpreter(buf, cpuOpts)
         try {
-            block(cpuInterp, "CPU (XNNPACK)")
-            return "CPU (XNNPACK)"
+            block(cpuInterp, "CPU (${numThreads}T XNNPACK)")
+            return "CPU (${numThreads}T XNNPACK)"
         } finally {
             try { cpuInterp.close() } catch (_: Throwable) {}
         }

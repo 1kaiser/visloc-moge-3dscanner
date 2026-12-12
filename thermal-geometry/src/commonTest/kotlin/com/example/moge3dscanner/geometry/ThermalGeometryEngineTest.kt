@@ -1,8 +1,10 @@
 package com.example.moge3dscanner.geometry
 
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.test.Test
@@ -356,5 +358,205 @@ class ThermalGeometryEngineTest {
         assertEquals(16, over16.size)
         assertEquals(0, over16.first())
         assertEquals(19, over16.last())
+    }
+
+    @Test
+    fun preAlignRawThermalToRgb_rectifiesDistortionAndInvert180() {
+        val rawTempC = FloatArray(ThermalGeometryEngine.RAW_PIXELS) { idx ->
+            val x = idx % ThermalGeometryEngine.RAW_W
+            20.0f + (x.toFloat() / (ThermalGeometryEngine.RAW_W - 1).toFloat()) * 20.0f
+        }
+
+        val normal = ThermalGeometryEngine.preAlignRawThermalToRgb(rawTempC, invert180 = false)
+        val inverted = ThermalGeometryEngine.preAlignRawThermalToRgb(rawTempC, invert180 = true)
+
+        val expectedPix = ThermalGeometryEngine.MOGE_OUT_W * ThermalGeometryEngine.MOGE_OUT_H
+        assertEquals(ThermalGeometryEngine.MOGE_OUT_W, normal.width)
+        assertEquals(ThermalGeometryEngine.MOGE_OUT_H, normal.height)
+        assertEquals(expectedPix, normal.rectTempC.size)
+        assertEquals(expectedPix, normal.rectValidMask.size)
+        assertEquals(expectedPix * 3, normal.rectRgbU8.size)
+        assertEquals(ThermalGeometryEngine.RAW_PIXELS, normal.rawTempC.size)
+
+        assertEquals(expectedPix, inverted.rectTempC.size)
+        assertEquals(expectedPix, inverted.rectValidMask.size)
+        assertEquals(expectedPix * 3, inverted.rectRgbU8.size)
+        assertContentEquals(normal.rectValidMask, inverted.rectValidMask)
+
+        val centerIdx = 240 * ThermalGeometryEngine.MOGE_OUT_W + 320
+        assertEquals(1, normal.rectValidMask[centerIdx].toInt())
+        assertTrue(normal.rectTempC[centerIdx].isFinite())
+        assertTrue(normal.rectTempC[centerIdx] in 20.0f..40.0f)
+        assertEquals(1, inverted.rectValidMask[centerIdx].toInt())
+        assertTrue(inverted.rectTempC[centerIdx].isFinite())
+
+        val validCount = normal.rectValidMask.count { it.toInt() != 0 }
+        val coveragePct = (validCount.toDouble() / expectedPix.toDouble()) * 100.0
+        assertTrue(coveragePct in 40.0..85.0, "Expected realistic HT-203U rectified coverage, got $coveragePct%")
+
+        // Verify outer corner (outside thermal FOV) remains invalid / cool-gray
+        assertEquals(0, normal.rectValidMask[0].toInt())
+        assertFalse(normal.rectTempC[0].isFinite())
+        val cg = ThermalGeometryEngine.COOL_GRAY_RGB
+        assertEquals(cg[0], normal.rectRgbU8[0])
+        assertEquals(cg[1], normal.rectRgbU8[1])
+        assertEquals(cg[2], normal.rectRgbU8[2])
+
+        // Verify invert180 reverses the left-to-right temperature gradient cleanly
+        val leftIdx = 240 * ThermalGeometryEngine.MOGE_OUT_W + 200
+        val rightIdx = 240 * ThermalGeometryEngine.MOGE_OUT_W + 440
+        assertEquals(1, normal.rectValidMask[leftIdx].toInt())
+        assertEquals(1, normal.rectValidMask[rightIdx].toInt())
+        assertTrue(
+            normal.rectTempC[rightIdx] > normal.rectTempC[leftIdx] + 8.0f,
+            "Normal orientation should increase left-to-right: L=${normal.rectTempC[leftIdx]}, R=${normal.rectTempC[rightIdx]}",
+        )
+        assertTrue(
+            inverted.rectTempC[leftIdx] > inverted.rectTempC[rightIdx] + 8.0f,
+            "invert180=true should reverse gradient right-to-left: L=${inverted.rectTempC[leftIdx]}, R=${inverted.rectTempC[rightIdx]}",
+        )
+
+        for (p in 0 until expectedPix) {
+            if (normal.rectValidMask[p].toInt() != 0) {
+                assertEquals(60.0f, normal.rectTempC[p] + inverted.rectTempC[p], 1e-2f)
+            }
+        }
+    }
+
+    @Test
+    fun optimizeF3JointBaseline_recoversBaselineAndBlocksWallGhosting() {
+        val h = ThermalGeometryEngine.MOGE_OUT_H
+        val w = ThermalGeometryEngine.MOGE_OUT_W
+        val nPix = h * w
+        val calib = ThermalGeometryEngine.RgbCalibration()
+        val f2 = ThermalGeometryEngine.DepthF2Calibration()
+
+        // Close foreground rectangle (Z = 0.45 m, 40 C) in front of background wall (Z = 1.50 m, 25 C)
+        val fgX0 = 312
+        val fgX1 = 468
+        val fgY0 = 160
+        val fgY1 = 320
+        val zFg = 0.45
+        val zBg = 1.50
+
+        val ptsCv = FloatArray(nPix * 3)
+        val mask = FloatArray(nPix) { 1.0f }
+        val rgbU8 = ByteArray(nPix * 3)
+        for (y in 0 until h) {
+            val ry0 = (y - calib.cy) / calib.fx
+            for (x in 0 until w) {
+                val idx = y * w + x
+                val isFg = x in fgX0..fgX1 && y in fgY0..fgY1
+                val z = if (isFg) zFg else zBg
+                val rx0 = (x - calib.cx) / calib.fx
+                ptsCv[3 * idx] = (rx0 * z).toFloat()
+                ptsCv[3 * idx + 1] = (ry0 * z).toFloat()
+                ptsCv[3 * idx + 2] = z.toFloat()
+                if (isFg) {
+                    rgbU8[3 * idx] = 240.toByte()
+                    rgbU8[3 * idx + 1] = 240.toByte()
+                    rgbU8[3 * idx + 2] = 240.toByte()
+                } else {
+                    rgbU8[3 * idx] = 40.toByte()
+                    rgbU8[3 * idx + 1] = 60.toByte()
+                    rgbU8[3 * idx + 2] = 80.toByte()
+                }
+            }
+        }
+        val view = ThermalGeometryEngine.safeUnprojectMoGeGltf(
+            ptsCv, null, mask, 1.0f, rgbU8, h, w, alreadyMetric = true,
+        )
+
+        // Render ground-truth 256x192 raw thermal at true baseline tx = -0.18 m, tz = 0.0
+        val rawTempC = FloatArray(ThermalGeometryEngine.RAW_PIXELS) { 25.0f }
+        val p9True = f2.params9.copyOf()
+        p9True[6] = -0.18
+        p9True[8] = 0.0
+        val rTrue = ThermalGeometryEngine.eulerRotMat(p9True[3], p9True[4], p9True[5])
+        val subSteps = 480
+        for (iy in 0..subSteps) {
+            val y = fgY0 + (fgY1 - fgY0) * (iy.toDouble() / subSteps)
+            val ry0 = (y - calib.cy) / calib.fx
+            for (ix in 0..subSteps) {
+                val x = fgX0 + (fgX1 - fgX0) * (ix.toDouble() / subSteps)
+                val rx0 = (x - calib.cx) / calib.fx
+                val sc = 1.0 / (1.0 + calib.k1 * (rx0 * rx0 + ry0 * ry0))
+                val px = rx0 * sc * zFg
+                val py = ry0 * sc * zFg
+                val pz = zFg
+                val ptz = rTrue[2][0] * px + rTrue[2][1] * py + rTrue[2][2] * pz + p9True[8]
+                if (ptz <= 0.08) continue
+                val ptx = rTrue[0][0] * px + rTrue[0][1] * py + rTrue[0][2] * pz + p9True[6]
+                val pty = rTrue[1][0] * px + rTrue[1][1] * py + rTrue[1][2] * pz + p9True[7]
+                val proj = ThermalGeometryEngine.projectThermalBrownConrady(
+                    ptx / ptz, pty / ptz, p9True[0], p9True[1], p9True[2], f2.dist4,
+                )
+                if (proj.inR &&
+                    proj.u >= 0.0 && proj.u <= ThermalGeometryEngine.RAW_W - 1.0 &&
+                    proj.v >= 0.0 && proj.v <= ThermalGeometryEngine.RAW_H - 1.0
+                ) {
+                    val ui = proj.u.roundToInt().coerceIn(0, ThermalGeometryEngine.RAW_W - 1)
+                    val vi = proj.v.roundToInt().coerceIn(0, ThermalGeometryEngine.RAW_H - 1)
+                    rawTempC[vi * ThermalGeometryEngine.RAW_W + ui] = 40.0f
+                }
+            }
+        }
+
+        val sv = ThermalGeometryEngine.projectSingleViewThermal(view, rawTempC, stride = 2, enableF3 = true)
+        assertTrue(sv.mesh.usedPerViewP9.isNotEmpty(), "Expected per-view F3 parameters")
+        val recoveredP9 = sv.mesh.usedPerViewP9[0]
+        assertTrue(
+            recoveredP9[6] < -0.14,
+            "Expected F3 baseline tx < -0.14 m (true -0.18 m), got ${recoveredP9[6]}",
+        )
+        assertTrue(
+            abs(recoveredP9[8]) < 0.02,
+            "Expected F3 baseline tz near 0.0 m, got ${recoveredP9[8]}",
+        )
+
+        // Foreground vertices (glZ > -0.6 m) receive hot > 36 C thermal readings
+        val nVerts = sv.mesh.positions.size / 3
+        var fgTotal = 0
+        var fgHot = 0
+        var fgInteriorTotal = 0
+        var bgLeftTotal = 0
+        var bgLeftOccluded = 0
+        var bgLeftGhostCount = 0
+        for (v in 0 until nVerts) {
+            val gx = sv.mesh.positions[3 * v]
+            val gy = sv.mesh.positions[3 * v + 1]
+            val gz = sv.mesh.positions[3 * v + 2]
+            val t = sv.mesh.tempC[v]
+            if (gz > -0.6f) {
+                fgTotal++
+                if (t.isFinite() && t > 36.0f) fgHot++
+                if (gx in 0.005f..0.118f && gy in -0.058f..0.058f) {
+                    fgInteriorTotal++
+                    assertTrue(
+                        t.isFinite() && t > 36.0f,
+                        "Expected interior foreground vertex ($gx, $gy, $gz) > 36 C, got $t",
+                    )
+                }
+            } else if (gz < -1.0f && gx < -0.025f) {
+                bgLeftTotal++
+                if (!t.isFinite()) bgLeftOccluded++
+                if (t.isFinite() && t > 35.0f) bgLeftGhostCount++
+            }
+        }
+        assertTrue(fgTotal > 1000 && fgInteriorTotal > 500, "Expected dense foreground mesh vertices")
+        assertTrue(fgHot * 100 >= fgTotal * 95, "Expected >=95% foreground vertices > 36 C ($fgHot/$fgTotal)")
+        assertTrue(bgLeftTotal > 1000 && bgLeftOccluded > 500, "Expected occluded wall vertices left of foreground")
+        assertEquals(0, bgLeftGhostCount, "Expected zero false >35 C ghosting on left background wall vertices")
+
+        // Also check 2D fused RGB image has zero false hot (>35 C Ironbow) ghosting on left background wall
+        var bg2dHotGhost = 0
+        for (y in 0 until h) {
+            for (x in 0 until fgX0) {
+                val p = y * w + x
+                val rU8 = sv.fused2DRgbU8[3 * p].toInt() and 0xFF
+                if (rU8 > 150) bg2dHotGhost++
+            }
+        }
+        assertEquals(0, bg2dHotGhost, "Expected zero false >35 C Ironbow ghosting in fused2DRgbU8 left of foreground")
     }
 }

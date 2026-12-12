@@ -23,7 +23,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -43,6 +45,7 @@ fun DatasetProcessorDialog(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val preferredAccel = remember { ThermalCalibrationManager.getPreferredAccelerator(context) }
     val datasets by remember { mutableStateOf(DatasetBatchProcessor.listDatasets(context)) }
     var selectedDataset by remember { mutableStateOf<DatasetItem?>(datasets.firstOrNull()) }
     var selectedEngine by remember { mutableStateOf(BatchMergeEngine.LOOPVIM_MOGE2) }
@@ -51,6 +54,7 @@ fun DatasetProcessorDialog(
     var enableF3 by remember { mutableStateOf(true) }
 
     var isProcessing by remember { mutableStateOf(false) }
+    var exportingDatasetName by remember { mutableStateOf<String?>(null) }
     var progressText by remember { mutableStateOf("") }
     var progressFraction by remember { mutableFloatStateOf(0f) }
 
@@ -76,15 +80,43 @@ fun DatasetProcessorDialog(
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalAlignment = Alignment.Top
                 ) {
-                    Text(
-                        text = "⚡ MERGE & POST-PROCESS",
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = Color(0xFF00E5FF)
-                    )
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "⚡ MERGE & POST-PROCESS",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color(0xFF00E5FF)
+                        )
+                        val accelLabel = when (preferredAccel) {
+                            InferenceAccelerator.CPU_XNNPACK -> "⚡ CPU (XNNPACK)"
+                            InferenceAccelerator.GPU_OPENCL -> "🎮 GPU (OpenCL)"
+                        }
+                        val accelColor = when (preferredAccel) {
+                            InferenceAccelerator.CPU_XNNPACK -> Color(0xFF69F0AE)
+                            InferenceAccelerator.GPU_OPENCL -> Color(0xFFFFCA28)
+                        }
+                        Box(
+                            modifier = Modifier
+                                .background(accelColor.copy(alpha = 0.16f), RoundedCornerShape(6.dp))
+                                .border(1.dp, accelColor.copy(alpha = 0.7f), RoundedCornerShape(6.dp))
+                                .padding(horizontal = 7.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = accelLabel,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 8.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = accelColor,
+                                maxLines = 1
+                            )
+                        }
+                    }
                     IconButton(
                         onClick = onDismiss,
                         enabled = !isProcessing,
@@ -250,6 +282,7 @@ fun DatasetProcessorDialog(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Row(
+                                    modifier = Modifier.weight(1f),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
@@ -268,6 +301,39 @@ fun DatasetProcessorDialog(
                                             color = Color.Gray
                                         )
                                     }
+                                }
+                                Spacer(Modifier.width(6.dp))
+                                val isExportingThis = (exportingDatasetName == item.name)
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .background(Color(0xFF00E5FF).copy(alpha = 0.14f), RoundedCornerShape(6.dp))
+                                        .border(1.dp, Color(0xFF00E5FF).copy(alpha = 0.65f), RoundedCornerShape(6.dp))
+                                        .clickable(enabled = !isProcessing && exportingDatasetName == null) {
+                                            exportingDatasetName = item.name
+                                            scope.launch {
+                                                val exportedName = withContext(Dispatchers.IO) {
+                                                    DatasetRecorder.exportDatasetZipToDownloads(context, item.directory)
+                                                }
+                                                exportingDatasetName = null
+                                                val msg = if (exportedName != null) {
+                                                    "Exported Downloads/$exportedName"
+                                                } else {
+                                                    "ZIP export failed for ${item.name}"
+                                                }
+                                                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                            }
+                                        }
+                                        .padding(horizontal = 8.dp, vertical = 5.dp)
+                                ) {
+                                    Text(
+                                        text = if (isExportingThis) "⏳ ZIP" else "📦 ZIP",
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 8.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color(0xFF00E5FF),
+                                        maxLines = 1
+                                    )
                                 }
                             }
                         }
@@ -320,6 +386,7 @@ fun DatasetProcessorDialog(
                                     loopSteps = loopSteps,
                                     enableF3 = enableF3,
                                     rotatePortraitRgbCcw = true,
+                                    preferredAccelerator = preferredAccel,
                                 )
                                 val result = DatasetBatchProcessor.processDataset(
                                     context = context,

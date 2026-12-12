@@ -4,7 +4,7 @@
   <tr>
     <td width="33.33%" align="center" valign="middle">
       <a href="https://blog.google/innovation-and-ai/models-and-research/gemini-models/gemini-4-argon/">
-        <img src="assets/gemini_4_argon.png" alt="Gemini 4 Argon" width="100%" />
+        <img src="assets/gemini_4_argon.png" alt="Gemini 4 Neon (Gemini 4 Neon / Carbon progression from Argon)" width="100%" />
       </a>
     </td>
     <td width="33.33%" align="center" valign="middle">
@@ -22,7 +22,17 @@
 
 **VisLoc-MoGe-3DScanner** is a self-contained Android application uniting the **Visual-Inertial Localization & Forster On-Manifold IMU Pre-Integration** architecture of [**`rsasaki0109/visloc-rs`**](https://github.com/rsasaki0109/visloc-rs) with **on-device MoGe-3 / MoGe-2 LiteRT monocular metric 3D geometry**, **2D/3D KLT optical flow correspondence**, and **radiometric USB-C thermal camera fusion**.
 
-Crafted with **[Gemini 4 Argon](https://blog.google/innovation-and-ai/models-and-research/gemini-models/gemini-4-argon/)**, **[Google Antigravity](https://antigravity.google/press)**, and built 3x faster using the official **[Android CLI](https://developer.android.com/blog/posts/android-cli-build-android-apps-3x-faster-using-any-agent)**.
+Crafted with **[Gemini 4 Neon](https://blog.google/innovation-and-ai/models-and-research/gemini-models/gemini-4-argon/)** *(Gemini 4 Neon / Carbon progression from Gemini 4 Argon)*, **[Google Antigravity 2.0](https://antigravity.google/press)**, and built 3x faster using the official **[Android CLI](https://developer.android.com/blog/posts/android-cli-build-android-apps-3x-faster-using-any-agent)**.
+
+<p align="center">
+  <a href="https://blog.google/innovation-and-ai/models-and-research/gemini-models/gemini-4-argon/"><img src="assets/gemini_logo.svg" alt="Gemini 4 Neon" height="28" /></a>
+  &nbsp;&nbsp;&bull;&nbsp;&nbsp;
+  <a href="https://antigravity.google/press"><img src="assets/antigravity_logo.svg" alt="Google Antigravity 2.0" height="28" /></a>
+  &nbsp;&nbsp;&bull;&nbsp;&nbsp;
+  <a href="https://developer.android.com/blog/posts/android-cli-build-android-apps-3x-faster-using-any-agent"><img src="assets/android_cli_logo.svg" alt="Android CLI" height="28" /></a>
+  &nbsp;&nbsp;&bull;&nbsp;&nbsp;
+  <a href="https://developer.android.com/blog/posts/android-cli-build-android-apps-3x-faster-using-any-agent"><img src="assets/android_lockup.svg" alt="Android Lockup" height="28" /></a>
+</p>
 
 Specifically engineered and hardware-verified for smartphones both **with** a 6-axis MEMS IMU and **without** a physical gyroscope—including the **Xiaomi Redmi 13C 5G (`23124RN87I`, MediaTek Dimensity 6100+)**, where continuous $SO(3)$ angular velocity $\boldsymbol{\omega}_{\text{eff}}(t)$ and gravity-compensated linear acceleration are synthesized from the hardware **Bosch `bmi2xy_acc` 3-axis accelerometer (400 Hz)**, **MEMSIC `mmc5603` 3-axis magnetometer (50 Hz)**, **AOSP/MTK `TYPE_GEOMAGNETIC_ROTATION_VECTOR` (100 Hz)**, and **2D/3D KLT visual correspondence**.
 
@@ -175,7 +185,7 @@ Synchronous 360° turntable evaluation (10 FPS slow rotation, 12.0s per loop) co
 | File | Description |
 | :--- | :--- |
 | `app/src/main/java/com/example/moge3dscanner/ui/main/VislocImuEngine.kt` | **Core `visloc-rs` Port**: `VislocMath` ($SO(3)$ `so3Exp`, `so3Log`, `rightJacobian`), `ForsterImuPreintegrator`, `VislocKltTracker` (2D/3D patch optical flow), `VislocViBundleAdjuster` (static gravity init, VIBA2 closed-form scale & 6-DoF pose fusion, TUM trajectory export), and `VislocSensorEngine` (Redmi 13C 5G hybrid accelerometer + magnetometer + geomagnetic rotation vector + pseudo-gyro synthesis) |
-| `app/src/main/java/com/example/moge3dscanner/ui/main/MainScreen.kt` | Compose UI, live `visloc-rs` VI-SLAM HUD, `Gemini 4 Argon • Antigravity v2.0` badge, CameraX analyzer, 6-DoF $SE(3)$ multi-frame point cloud transformer, OpenGL ES & Filament 3D viewers, GLB/PLY/TUM exporters |
+| `app/src/main/java/com/example/moge3dscanner/ui/main/MainScreen.kt` | Compose UI, live `visloc-rs` VI-SLAM HUD, `Gemini 4 Neon • Antigravity 2.0 • Android CLI` badge (vector drawables `ic_gemini_logo`, `ic_antigravity_logo`, `ic_android_cli_logo`), CameraX analyzer, 6-DoF $SE(3)$ multi-frame point cloud transformer, OpenGL ES & Filament 3D viewers, GLB/PLY/TUM exporters |
 | `app/src/main/java/com/example/moge3dscanner/ui/main/MogeInterpreter.kt` | LiteRT / TFLite engine supporting MoGe-3 ViT-L INT8 metric depth and MoGe-2 FP16 |
 | `app/src/main/java/com/example/moge3dscanner/ui/main/Filament3DViewer.kt` | Native Google Filament 1.71.5 PBR GLB viewer |
 | `app/src/main/java/com/example/moge3dscanner/ui/main/DatasetBatchProcessor.kt` | Offline dataset batch processor generating Fused, RGB, and Thermal 3D GLB models |
@@ -214,11 +224,11 @@ adb -s <PHONE_IP>:<CONNECT_PORT> shell am start -n com.example.vislocmoge3dscann
 
 ## 📚 Citations & References
 
-* **Google DeepMind & Gemini 4 Argon**:
-  * *Gemini 4 Argon Announcement*: [https://blog.google/innovation-and-ai/models-and-research/gemini-models/gemini-4-argon/](https://blog.google/innovation-and-ai/models-and-research/gemini-models/gemini-4-argon/)
+* **Google DeepMind & Gemini 4 Neon** *(Gemini 4 Neon / Carbon progression from Gemini 4 Argon)*:
+  * *Gemini 4 Argon Announcement (origin of the Gemini 4 Neon / Carbon series)*: [https://blog.google/innovation-and-ai/models-and-research/gemini-models/gemini-4-argon/](https://blog.google/innovation-and-ai/models-and-research/gemini-models/gemini-4-argon/)
   * *Gemini 4 Argon Model Card*: [https://deepmind.google/models/model-cards/gemini-4-argon/](https://deepmind.google/models/model-cards/gemini-4-argon/)
   * *Gemini 4 Argon for Robotics*: [https://developers.googleblog.com/gemini-4-argon-for-robotics/](https://developers.googleblog.com/gemini-4-argon-for-robotics/)
-  * *Google Antigravity Press Assets & Lockup*: [https://antigravity.google/press](https://antigravity.google/press)
+  * *Google Antigravity 2.0 Press Assets & Lockup*: [https://antigravity.google/press](https://antigravity.google/press)
 * **Android Developer Tools & CLI**:
   * *Android CLI Article*: [https://developer.android.com/blog/posts/android-cli-build-android-apps-3x-faster-using-any-agent](https://developer.android.com/blog/posts/android-cli-build-android-apps-3x-faster-using-any-agent)
 * **`visloc-rs` — Visual Localization & Visual-Inertial SLAM in Rust**:

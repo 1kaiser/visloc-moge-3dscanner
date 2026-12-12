@@ -8,8 +8,43 @@ import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sqrt
+import kotlin.math.tan
 
 class GLPointRenderer : GLSurfaceView.Renderer {
+
+    companion object {
+        const val DEFAULT_FILL_FRACTION = 0.85f
+        const val FOV_Y_DEG = 45f
+
+        /**
+         * Computes the default camera Z distance so the bounding volume occupies [fillFraction]
+         * (default 0.85x) of `min(viewportWidth, viewportHeight)` in perspective projection.
+         */
+        fun computeFitZoom(
+            halfX: Float,
+            halfY: Float,
+            halfZ: Float,
+            viewportWidth: Int,
+            viewportHeight: Int,
+            fovYDeg: Float = FOV_Y_DEG,
+            fillFraction: Float = DEFAULT_FILL_FRACTION,
+        ): Float {
+            val aspect = if (viewportWidth > 0 && viewportHeight > 0) {
+                viewportWidth.toFloat() / viewportHeight.toFloat()
+            } else {
+                0.45f
+            }
+            val tanHalfV = tan(Math.toRadians((fovYDeg * 0.5).toDouble())).toFloat()
+            val tanHalfMin = min(tanHalfV, tanHalfV * aspect).coerceAtLeast(1e-3f)
+            val diagHalf = sqrt(halfX * halfX + halfY * halfY + halfZ * halfZ)
+            val radiusFit = max(max(halfX, halfY), diagHalf * 0.82f).coerceAtLeast(0.15f)
+            val dist = (radiusFit / (fillFraction * tanHalfMin)) + halfZ * 0.5f
+            return dist.coerceIn(0.6f, 35.0f)
+        }
+    }
 
     private val vertexShaderCode = """
         uniform mat4 uMVPMatrix;
@@ -45,10 +80,19 @@ class GLPointRenderer : GLSurfaceView.Renderer {
     private val projMatrix = FloatArray(16)
     private val mvpMatrix = FloatArray(16)
 
-    // Centroid offsets
+    // Centroid & bounding half-extents
     private var centerX: Float = 0f
     private var centerY: Float = 0f
     private var centerZ: Float = 0f
+    private var halfX: Float = 0.5f
+    private var halfY: Float = 0.5f
+    private var halfZ: Float = 0.5f
+    private var viewportWidth: Int = 720
+    private var viewportHeight: Int = 1600
+    var defaultFitZoom: Float = 3.0f
+        private set
+    @Volatile
+    var hasUserZoomed: Boolean = false
 
     // Listener for rendering trigger
     var onNewPointsListener: (() -> Unit)? = null
@@ -82,7 +126,7 @@ class GLPointRenderer : GLSurfaceView.Renderer {
     private var lastFrameTimeNs: Long = 0L
     var requestRenderListener: (() -> Unit)? = null
 
-    /** Resets user-applied orbital rotation and pan back to default origin. */
+    /** Resets user-applied orbital rotation and pan back to default 0.85x fit origin. */
     fun resetAngles() {
         targetYaw = 0f
         targetPitch = 0f
@@ -90,8 +134,9 @@ class GLPointRenderer : GLSurfaceView.Renderer {
         yaw = 0f
         pitch = 0f
         roll = 0f
-        targetZoom = 3.0f
-        zoom = 3.0f
+        hasUserZoomed = false
+        targetZoom = defaultFitZoom
+        zoom = defaultFitZoom
         targetPanX = 0f
         targetPanY = 0f
         panX = 0f
@@ -103,21 +148,59 @@ class GLPointRenderer : GLSurfaceView.Renderer {
         Matrix.setIdentityM(gravityAlignMatrix, 0)
     }
 
+    fun fitToViewport() {
+        hasUserZoomed = false
+        defaultFitZoom = computeFitZoom(halfX, halfY, halfZ, viewportWidth, viewportHeight)
+        targetZoom = defaultFitZoom
+        targetPanX = 0f
+        targetPanY = 0f
+        targetYaw = 0f
+        targetPitch = 0f
+        targetRoll = 0f
+        requestRenderListener?.invoke()
+    }
+
     @Synchronized
-    fun updatePoints(positions: FloatArray, colors: FloatArray) {
+    fun updatePoints(positions: FloatArray, colors: FloatArray, autoFit: Boolean = true) {
+        val prevNumPoints = numPoints
         numPoints = positions.size / 3
         if (numPoints > 0) {
-            var sumX = 0f
-            var sumY = 0f
-            var sumZ = 0f
+            var minX = Float.POSITIVE_INFINITY
+            var minY = Float.POSITIVE_INFINITY
+            var minZ = Float.POSITIVE_INFINITY
+            var maxX = Float.NEGATIVE_INFINITY
+            var maxY = Float.NEGATIVE_INFINITY
+            var maxZ = Float.NEGATIVE_INFINITY
             for (i in 0 until numPoints) {
-                sumX += positions[i * 3]
-                sumY += positions[i * 3 + 1]
-                sumZ += positions[i * 3 + 2]
+                val x = positions[i * 3]
+                val y = positions[i * 3 + 1]
+                val z = positions[i * 3 + 2]
+                if (!x.isFinite() || !y.isFinite() || !z.isFinite()) continue
+                if (x < minX) minX = x
+                if (y < minY) minY = y
+                if (z < minZ) minZ = z
+                if (x > maxX) maxX = x
+                if (y > maxY) maxY = y
+                if (z > maxZ) maxZ = z
             }
-            centerX = sumX / numPoints
-            centerY = sumY / numPoints
-            centerZ = sumZ / numPoints
+            if (minX.isFinite() && maxX.isFinite()) {
+                centerX = 0.5f * (minX + maxX)
+                centerY = 0.5f * (minY + maxY)
+                centerZ = 0.5f * (minZ + maxZ)
+                halfX = max(0.5f * (maxX - minX), 0.05f)
+                halfY = max(0.5f * (maxY - minY), 0.05f)
+                halfZ = max(0.5f * (maxZ - minZ), 0.05f)
+                defaultFitZoom = computeFitZoom(halfX, halfY, halfZ, viewportWidth, viewportHeight)
+                if (autoFit || prevNumPoints == 0) {
+                    hasUserZoomed = false
+                    zoom = defaultFitZoom
+                    targetZoom = defaultFitZoom
+                    panX = 0f
+                    panY = 0f
+                    targetPanX = 0f
+                    targetPanY = 0f
+                }
+            }
         }
         
         val vbb = ByteBuffer.allocateDirect(positions.size * 4)
@@ -158,9 +241,18 @@ class GLPointRenderer : GLSurfaceView.Renderer {
 
     override fun onSurfaceChanged(unused: GL10?, width: Int, height: Int) {
         GLES20.glViewport(0, 0, width, height)
-        val ratio = width.toFloat() / height
+        viewportWidth = width
+        viewportHeight = height
+        val ratio = width.toFloat() / height.coerceAtLeast(1)
         // Perspective projection
-        Matrix.perspectiveM(projMatrix, 0, 45f, ratio, 0.1f, 100f)
+        Matrix.perspectiveM(projMatrix, 0, FOV_Y_DEG, ratio, 0.1f, 100f)
+        if (numPoints > 0) {
+            defaultFitZoom = computeFitZoom(halfX, halfY, halfZ, width, height)
+            if (!hasUserZoomed) {
+                zoom = defaultFitZoom
+                targetZoom = defaultFitZoom
+            }
+        }
     }
 
     override fun onDrawFrame(unused: GL10?) {

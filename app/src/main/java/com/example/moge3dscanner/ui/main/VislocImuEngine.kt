@@ -113,7 +113,8 @@ data class VislocTelemetrySnapshot(
     val vibaScale: Float = 1.0f,
     val keyframeCount: Int = 0,
     val lastKltInliers: Int = 0,
-    val biasAccNorm: Float = 0f
+    val biasAccNorm: Float = 0f,
+    val rotMatrix: FloatArray = VislocMath.identity3()
 )
 
 /**
@@ -1252,7 +1253,8 @@ class VislocSensorEngine(
                 vibaScale = lastKf?.scaleFactor ?: 1.0f,
                 keyframeCount = viBundleAdjuster.trajectory.size,
                 lastKltInliers = lastKf?.kltMatches ?: 0,
-                biasAccNorm = viBundleAdjuster.getAccBiasNorm()
+                biasAccNorm = viBundleAdjuster.getAccBiasNorm(),
+                rotMatrix = rSnap
             )
         )
     }

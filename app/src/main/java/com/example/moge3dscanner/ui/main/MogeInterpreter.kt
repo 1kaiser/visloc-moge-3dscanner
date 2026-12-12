@@ -48,6 +48,7 @@ data class MogeDenseOutput(
  */
 class MogeInterpreter(
     private val context: Context,
+    val preferredAccelerator: InferenceAccelerator = ThermalCalibrationManager.getPreferredAccelerator(context),
     private val onStatusUpdate: ((String) -> Unit)? = null
 ) {
 
@@ -313,7 +314,17 @@ class MogeInterpreter(
         mappedModelBuffer = modelBuffer
         activeModelName = loadedModel ?: MOGE2_VITS_FILENAME
 
-        if (!initInterpreterWithGpuFallback(modelBuffer)) {
+        val initOk = when (preferredAccelerator) {
+            InferenceAccelerator.CPU_XNNPACK -> {
+                onStatusUpdate?.invoke("Initializing $activeModelName on CPU (XNNPACK)...")
+                initCpuInterpreter(modelBuffer)
+            }
+            InferenceAccelerator.GPU_OPENCL -> {
+                onStatusUpdate?.invoke("Initializing $activeModelName on GPU (OpenCL)...")
+                initInterpreterWithGpuFallback(modelBuffer)
+            }
+        }
+        if (!initOk) {
             return
         }
 
@@ -368,11 +379,13 @@ class MogeInterpreter(
         return try {
             closeDelegateAndInterpreterOnly()
             modelBuffer.rewind()
+            val numThreads = Runtime.getRuntime().availableProcessors().coerceIn(4, 6)
             val cpuOptions = Interpreter.Options().apply {
-                setNumThreads(4)
+                setNumThreads(numThreads)
+                setUseXNNPACK(true)
             }
             interpreter = Interpreter(modelBuffer, cpuOptions)
-            activeAccelerator = "CPU (XNNPACK)"
+            activeAccelerator = "CPU (${numThreads}T XNNPACK)"
             true
         } catch (cpuException: Throwable) {
             loadError = cpuException.message ?: "LiteRT CPU initialization failed"
@@ -526,11 +539,17 @@ class MogeInterpreter(
     @Synchronized
     fun runDenseInference(orientedLandscapeRgb: Bitmap): MogeDenseOutput? {
         if (interpreter == null) return null
+        val t0 = System.currentTimeMillis()
         return try {
-            executeDenseInference(orientedLandscapeRgb)
+            val out = executeDenseInference(orientedLandscapeRgb)
+            Log.i(TAG, "runDenseInference ($activeAccelerator) completed in ${System.currentTimeMillis() - t0} ms")
+            out
         } catch (t: Throwable) {
             if (gpuDelegate != null && fallbackToCpu()) {
-                executeDenseInference(orientedLandscapeRgb)
+                val tRetry = System.currentTimeMillis()
+                val out = executeDenseInference(orientedLandscapeRgb)
+                Log.i(TAG, "runDenseInference ($activeAccelerator fallback) completed in ${System.currentTimeMillis() - tRetry} ms")
+                out
             } else {
                 Log.e(TAG, "Dense MoGe inference failed", t)
                 null

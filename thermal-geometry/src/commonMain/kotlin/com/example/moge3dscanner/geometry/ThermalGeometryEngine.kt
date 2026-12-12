@@ -208,6 +208,19 @@ object ThermalGeometryEngine {
         val thOnlyColorsU8: ByteArray,
         val thOnlyIndices: IntArray,
         val stats: FusionThermalStats,
+        val usedPerViewP9: Array<DoubleArray> = emptyArray(),
+        val calibratedPtsAll: Array<FloatArray> = emptyArray(),
+    )
+
+    data class PreAlignedThermalFrame(
+        val rawTempC: FloatArray,
+        val rectTempC: FloatArray,
+        val rectValidMask: ByteArray,
+        val width: Int,
+        val height: Int,
+        val tLo: Double,
+        val tHi: Double,
+        val rectRgbU8: ByteArray,
     )
 
     data class SingleViewThermalResult(
@@ -219,6 +232,7 @@ object ThermalGeometryEngine {
         val thermalOnlyColorsFloat: FloatArray,
         val fused2DRgbU8: ByteArray,
         val mesh: FusedThermalMeshResult,
+        val preAlignedThermal: PreAlignedThermalFrame? = null,
     )
 
     // -------------------------------------------------------------------------
@@ -718,16 +732,329 @@ object ThermalGeometryEngine {
         return (a + b + c + d).toFloat()
     }
 
-    fun erodeMin3x3(zbuf: FloatArray, h: Int, w: Int): FloatArray {
+    /**
+     * Stage-1 Orientation Fix: returns raw HT-203U Celsius temperatures with optional 180-degree
+     * sensor flip applied before undistortion and 3D assignment.
+     */
+    fun orientRawThermalTempC(rawTempC: FloatArray, invert180: Boolean = false): FloatArray {
+        val src = if (rawTempC.size == RAW_PIXELS) rawTempC else rawTempC.copyOf(RAW_PIXELS)
+        if (!invert180) return src
+        return FloatArray(RAW_PIXELS) { i -> src[RAW_PIXELS - 1 - i] }
+    }
+
+    /**
+     * Stage-1 Pre-3D Alignment: undistorts and rectifies the raw 256x192 HT-203U radiometric
+     * thermal frame onto the RGB pinhole image plane (using Brown-Conrady `dist4`, `rgbCalib`, and
+     * rotational alignment from `baseCalib`) BEFORE MoGe-2 3D positioning or Z-buffered stereo
+     * parallax assignment. Produces a clean, crosshair-free rectified temperature map and preview.
+     */
+    fun preAlignRawThermalToRgb(
+        rawTempC: FloatArray,
+        h: Int = MOGE_OUT_H,
+        w: Int = MOGE_OUT_W,
+        rgbCalib: RgbCalibration = RgbCalibration(),
+        baseCalib: DepthF2Calibration = DepthF2Calibration(),
+        invert180: Boolean = false,
+    ): PreAlignedThermalFrame {
+        val orientedTemp = orientRawThermalTempC(rawTempC, invert180)
+        val nPix = h * w
+        val rectTempC = FloatArray(nPix) { Float.NaN }
+        val rectValidMask = ByteArray(nPix)
+
+        val scaleH = h.toDouble() / MOGE_OUT_H.toDouble()
+        val fRgbEff = rgbCalib.fx * scaleH
+        val cxRgbEff = if (w == MOGE_OUT_W) rgbCalib.cx else w * 0.5
+        val cyRgbEff = if (h == MOGE_OUT_H) rgbCalib.cy else h * 0.5
+        val k1Rgb = rgbCalib.k1
+        val p9 = baseCalib.params9
+        val rRig = eulerRotMat(p9[3], p9[4], p9[5])
+        val dist4 = baseCalib.dist4
+
+        val validBuf = FloatArray(nPix)
+        var validCnt = 0
+        for (y in 0 until h) {
+            val ry0 = (y - cyRgbEff) / fRgbEff
+            for (x in 0 until w) {
+                val rx0 = (x - cxRgbEff) / fRgbEff
+                val sc = 1.0 / (1.0 + k1Rgb * (rx0 * rx0 + ry0 * ry0))
+                val px = rx0 * sc
+                val py = ry0 * sc
+                val pz = 1.0
+                val ptz = rRig[2][0] * px + rRig[2][1] * py + rRig[2][2] * pz
+                if (ptz <= 0.08) continue
+                val ptx = rRig[0][0] * px + rRig[0][1] * py + rRig[0][2] * pz
+                val pty = rRig[1][0] * px + rRig[1][1] * py + rRig[1][2] * pz
+                val proj = projectThermalBrownConrady(ptx / ptz, pty / ptz, p9[0], p9[1], p9[2], dist4)
+                if (!proj.inR || proj.u < 0.5 || proj.u > RAW_W - 1.5 || proj.v < 0.5 || proj.v > RAW_H - 1.5) continue
+                val t = bilinearSample(orientedTemp, RAW_H, RAW_W, proj.u, proj.v)
+                val idx = y * w + x
+                rectTempC[idx] = t
+                rectValidMask[idx] = 1
+                validBuf[validCnt++] = t
+            }
+        }
+
+        var tLo = 20.0
+        var tHi = 45.0
+        if (validCnt > 0) {
+            val sliced = validBuf.copyOf(validCnt)
+            tLo = percentileOf(sliced, 2.0).toDouble()
+            tHi = percentileOf(sliced, 98.0).toDouble()
+            if (tHi <= tLo + 0.2) tHi = tLo + 0.5
+        }
+        val rectRgbU8 = applyIronbowWhiteBg(rectTempC, tLo, tHi)
+        return PreAlignedThermalFrame(
+            rawTempC = orientedTemp,
+            rectTempC = rectTempC,
+            rectValidMask = rectValidMask,
+            width = w,
+            height = h,
+            tLo = tLo,
+            tHi = tHi,
+            rectRgbU8 = rectRgbU8,
+        )
+    }
+
+    private fun solveLinearSystem(aIn: Array<DoubleArray>, bIn: DoubleArray): DoubleArray? {
+        val n = bIn.size
+        val a = Array(n) { r -> aIn[r].copyOf() }
+        val b = bIn.copyOf()
+        for (col in 0 until n) {
+            var piv = col
+            var best = abs(a[col][col])
+            for (r in col + 1 until n) {
+                val v = abs(a[r][col])
+                if (v > best) {
+                    best = v
+                    piv = r
+                }
+            }
+            if (best < 1e-12) return null
+            if (piv != col) {
+                val tmp = a[col]; a[col] = a[piv]; a[piv] = tmp
+                val tb = b[col]; b[col] = b[piv]; b[piv] = tb
+            }
+            val diag = a[col][col]
+            for (r in col + 1 until n) {
+                val factor = a[r][col] / diag
+                if (factor == 0.0) continue
+                for (c in col until n) a[r][c] -= factor * a[col][c]
+                b[r] -= factor * b[col]
+            }
+        }
+        val x = DoubleArray(n)
+        for (r in n - 1 downTo 0) {
+            var s = b[r]
+            for (c in r + 1 until n) s -= a[r][c] * x[c]
+            x[r] = s / a[r][r]
+        }
+        return x
+    }
+
+    /**
+     * Computes 3x3 homography H mapping RGB normalized coordinates `(uRgb, vRgb)` inside the
+     * 4-corner quad `[A, B, C, D]` to unit transformed thermal coordinates `(tx, ty) in [0, 1]^2`.
+     */
+    private fun solveHomographyQuadToUnit(
+        a: Pair<Float, Float>,
+        b: Pair<Float, Float>,
+        c: Pair<Float, Float>,
+        d: Pair<Float, Float>,
+    ): DoubleArray? {
+        val srcPts = arrayOf(
+            doubleArrayOf(a.first.toDouble(), a.second.toDouble()),
+            doubleArrayOf(b.first.toDouble(), b.second.toDouble()),
+            doubleArrayOf(c.first.toDouble(), c.second.toDouble()),
+            doubleArrayOf(d.first.toDouble(), d.second.toDouble()),
+        )
+        val dstPts = arrayOf(
+            doubleArrayOf(0.0, 0.0),
+            doubleArrayOf(1.0, 0.0),
+            doubleArrayOf(1.0, 1.0),
+            doubleArrayOf(0.0, 1.0),
+        )
+        val mat = Array(8) { DoubleArray(8) }
+        val rhs = DoubleArray(8)
+        for (i in 0 until 4) {
+            val sx = srcPts[i][0]; val sy = srcPts[i][1]
+            val dx = dstPts[i][0]; val dy = dstPts[i][1]
+            val r0 = 2 * i
+            mat[r0][0] = sx; mat[r0][1] = sy; mat[r0][2] = 1.0
+            mat[r0][6] = -dx * sx; mat[r0][7] = -dx * sy
+            rhs[r0] = dx
+            val r1 = r0 + 1
+            mat[r1][3] = sx; mat[r1][4] = sy; mat[r1][5] = 1.0
+            mat[r1][6] = -dy * sx; mat[r1][7] = -dy * sy
+            rhs[r1] = dy
+        }
+        val h8 = solveLinearSystem(mat, rhs) ?: return null
+        return doubleArrayOf(h8[0], h8[1], h8[2], h8[3], h8[4], h8[5], h8[6], h8[7], 1.0)
+    }
+
+    /**
+     * Stage-1 Pre-3D Alignment using manual 4-corner quad calibration directly on the raw `256x192`
+     * radiometric thermal sensor data (bypassing crosshair-baked preview PNGs), then mapping onto the
+     * MoGe-2 3D mesh for radiometric PLY + `0%`-grey thermal-only GLB export.
+     */
+    fun projectSingleViewPreAlignedQuadRaw(
+        view: UnprojectedView,
+        rawTempC: FloatArray,
+        cornerA: Pair<Float, Float>,
+        cornerB: Pair<Float, Float>,
+        cornerC: Pair<Float, Float>,
+        cornerD: Pair<Float, Float>,
+        rotDeg: Int = 0,
+        flipH: Boolean = false,
+        stride: Int = 2,
+        invert180: Boolean = false,
+    ): SingleViewThermalResult {
+        val orientedTemp = orientRawThermalTempC(rawTempC, invert180)
+        val hMat = solveHomographyQuadToUnit(cornerA, cornerB, cornerC, cornerD)
+        val h = view.h
+        val w = view.w
+        val nPix = h * w
+        val rectTempC = FloatArray(nPix) { Float.NaN }
+        val rectValidMask = ByteArray(nPix)
+        val validBuf = FloatArray(nPix)
+        var validCnt = 0
+        val rotNorm = ((rotDeg % 360) + 360) % 360
+
+        if (hMat != null) {
+            val invW = 1.0 / max(1, w - 1)
+            val invH = 1.0 / max(1, h - 1)
+            for (y in 0 until h) {
+                val vNorm = y * invH
+                for (x in 0 until w) {
+                    val uNorm = x * invW
+                    val denom = hMat[6] * uNorm + hMat[7] * vNorm + hMat[8]
+                    if (abs(denom) < 1e-8) continue
+                    val tx = (hMat[0] * uNorm + hMat[1] * vNorm + hMat[2]) / denom
+                    val ty = (hMat[3] * uNorm + hMat[4] * vNorm + hMat[5]) / denom
+                    if (tx < 0.0 || tx > 1.0 || ty < 0.0 || ty > 1.0) continue
+
+                    val fx = if (flipH) 1.0 - tx else tx
+                    val fy = ty
+                    val (sx, sy) = when (rotNorm) {
+                        90 -> Pair(fy, 1.0 - fx)
+                        180 -> Pair(1.0 - fx, 1.0 - fy)
+                        270 -> Pair(1.0 - fy, fx)
+                        else -> Pair(fx, fy)
+                    }
+                    val uRaw = (sx * (RAW_W - 1)).coerceIn(0.0, (RAW_W - 2).toDouble())
+                    val vRaw = (sy * (RAW_H - 1)).coerceIn(0.0, (RAW_H - 2).toDouble())
+                    val t = bilinearSample(orientedTemp, RAW_H, RAW_W, uRaw, vRaw)
+                    val idx = y * w + x
+                    rectTempC[idx] = t
+                    rectValidMask[idx] = 1
+                    validBuf[validCnt++] = t
+                }
+            }
+        }
+
+        var tLo = 20.0
+        var tHi = 45.0
+        if (validCnt > 0) {
+            val sliced = validBuf.copyOf(validCnt)
+            tLo = percentileOf(sliced, 2.0).toDouble()
+            tHi = percentileOf(sliced, 98.0).toDouble()
+            if (tHi <= tLo + 0.2) tHi = tLo + 0.5
+        }
+        val rectRgbU8 = applyIronbowWhiteBg(rectTempC, tLo, tHi)
+        val preAligned = PreAlignedThermalFrame(
+            rawTempC = orientedTemp,
+            rectTempC = rectTempC,
+            rectValidMask = rectValidMask,
+            width = w,
+            height = h,
+            tLo = tLo,
+            tHi = tHi,
+            rectRgbU8 = rectRgbU8,
+        )
+
+        val identityR = arrayOf(
+            doubleArrayOf(1.0, 0.0, 0.0),
+            doubleArrayOf(0.0, 1.0, 0.0),
+            doubleArrayOf(0.0, 0.0, 1.0),
+        )
+        val zeroT = doubleArrayOf(0.0, 0.0, 0.0)
+        val grid = buildViewGridMesh(view, ViewTransform(1.0, identityR, zeroT, null, 18, 24), stride, 0, false)
+        val totalVerts = grid.positions.size / 3
+        val tempC = FloatArray(totalVerts) { v ->
+            val sp = grid.srcMap[v]
+            if (rectValidMask[sp].toInt() != 0) rectTempC[sp] else Float.NaN
+        }
+        var covCnt = 0
+        for (v in 0 until totalVerts) if (tempC[v].isFinite()) covCnt++
+        val coveragePct = (((covCnt.toDouble() / max(totalVerts, 1).toDouble()) * 100.0) * 100.0).roundToInt() / 100.0
+        val colorsThermalU8 = applyIronbowWhiteBg(tempC, tLo, tHi)
+        val colorsFusedU8 = buildFusedColorsU8(grid.colorsRgbU8, colorsThermalU8, tempC)
+        val thSub = extractThermalOnlySubmesh(grid.positions, grid.normals, colorsThermalU8, grid.indices, tempC)
+
+        fun round2(v: Double): Double = (v * 100.0).roundToInt() / 100.0
+        val mesh = FusedThermalMeshResult(
+            positions = grid.positions,
+            normals = grid.normals,
+            colorsRgbU8 = grid.colorsRgbU8,
+            colorsFusedU8 = colorsFusedU8,
+            colorsThermalU8 = colorsThermalU8,
+            indicesRgb = grid.indices,
+            tempC = tempC,
+            thOnlyPositions = thSub.positions,
+            thOnlyNormals = thSub.normals,
+            thOnlyColorsU8 = thSub.colorsU8,
+            thOnlyIndices = thSub.indices,
+            stats = FusionThermalStats(
+                vertexCount = totalVerts,
+                triCountRgb = grid.indices.size / 3,
+                thOnlyVertCount = thSub.positions.size / 3,
+                triCountThOnly = thSub.indices.size / 3,
+                coveragePct = coveragePct,
+                medianAbsDt = null,
+                tLo = round2(tLo),
+                tHi = round2(tHi),
+            ),
+        )
+
+        val fused2DRgbU8 = view.rgbU8.copyOf()
+        for (p in 0 until nPix) {
+            if (rectValidMask[p].toInt() != 0) {
+                fused2DRgbU8[3 * p] = rectRgbU8[3 * p]
+                fused2DRgbU8[3 * p + 1] = rectRgbU8[3 * p + 1]
+                fused2DRgbU8[3 * p + 2] = rectRgbU8[3 * p + 2]
+            }
+        }
+
+        val rawCvPositions = extractKltRawCvPositions(view)
+        val rgbColorsFloat = FloatArray(totalVerts * 3) { i -> (mesh.colorsRgbU8[i].toInt() and 0xFF) / 255.0f }
+        val fusedColorsFloat = FloatArray(totalVerts * 3) { i -> (mesh.colorsFusedU8[i].toInt() and 0xFF) / 255.0f }
+        val thColorsFloat = FloatArray(mesh.thOnlyColorsU8.size) { i -> (mesh.thOnlyColorsU8[i].toInt() and 0xFF) / 255.0f }
+
+        return SingleViewThermalResult(
+            glPositions = mesh.positions,
+            rawCvPositions = rawCvPositions,
+            rgbColorsFloat = rgbColorsFloat,
+            fusedColorsFloat = fusedColorsFloat,
+            thermalOnlyPositions = mesh.thOnlyPositions,
+            thermalOnlyColorsFloat = thColorsFloat,
+            fused2DRgbU8 = fused2DRgbU8,
+            mesh = mesh,
+            preAlignedThermal = preAligned,
+        )
+    }
+
+    private fun erodeMin(zbuf: FloatArray, h: Int, w: Int, radius: Int): FloatArray {
         val out = FloatArray(h * w)
         for (y in 0 until h) {
+            val y0 = max(0, y - radius)
+            val y1 = min(h - 1, y + radius)
             for (x in 0 until w) {
+                val x0 = max(0, x - radius)
+                val x1 = min(w - 1, x + radius)
                 var m = 1e6f
-                for (dy in -1..1) {
-                    val yy = (y + dy).coerceIn(0, h - 1)
-                    for (dx in -1..1) {
-                        val xx = (x + dx).coerceIn(0, w - 1)
-                        val v = zbuf[yy * w + xx]
+                for (yy in y0..y1) {
+                    val rowOff = yy * w
+                    for (xx in x0..x1) {
+                        val v = zbuf[rowOff + xx]
                         if (v < m) m = v
                     }
                 }
@@ -735,6 +1062,132 @@ object ThermalGeometryEngine {
             }
         }
         return out
+    }
+
+    fun erodeMin3x3(zbuf: FloatArray, h: Int, w: Int): FloatArray = erodeMin(zbuf, h, w, 1)
+
+    fun erodeMin5x5(zbuf: FloatArray, h: Int, w: Int): FloatArray = erodeMin(zbuf, h, w, 2)
+
+    private fun boxSmooth3x3(img: FloatArray, h: Int, w: Int): FloatArray {
+        val out = FloatArray(h * w)
+        for (y in 0 until h) {
+            val ym = max(0, y - 1)
+            val yp = min(h - 1, y + 1)
+            for (x in 0 until w) {
+                val xm = max(0, x - 1)
+                val xp = min(w - 1, x + 1)
+                val sum = img[ym * w + xm] + img[ym * w + x] + img[ym * w + xp] +
+                    img[y * w + xm] + img[y * w + x] + img[y * w + xp] +
+                    img[yp * w + xm] + img[yp * w + x] + img[yp * w + xp]
+                out[y * w + x] = sum / 9f
+            }
+        }
+        return out
+    }
+
+    private fun buildHoleFreeOcclusionPts(
+        depthSafe: FloatArray,
+        h: Int,
+        w: Int,
+        fMoge: Double,
+        rgbCalib: RgbCalibration,
+    ): Pair<FloatArray, ByteArray> {
+        val nPix = h * w
+        val zOcc = FloatArray(nPix)
+        val occMask = ByteArray(nPix)
+        val zRatio = (rgbCalib.fx * (h.toDouble() / MOGE_OUT_H.toDouble())) / fMoge
+        val scaleH = h.toDouble() / MOGE_OUT_H.toDouble()
+        val fRgbEff = rgbCalib.fx * scaleH
+        val cxRgbEff = if (w == MOGE_OUT_W) rgbCalib.cx else w * 0.5
+        val cyRgbEff = if (h == MOGE_OUT_H) rgbCalib.cy else h * 0.5
+        val k1Rgb = rgbCalib.k1
+
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val idx = y * w + x
+                var z = depthSafe[idx]
+                if (!z.isFinite() || z <= 0.08f) {
+                    var m = Float.POSITIVE_INFINITY
+                    for (dy in -1..1) {
+                        val yy = (y + dy).coerceIn(0, h - 1)
+                        for (dx in -1..1) {
+                            val zz = depthSafe[yy * w + (x + dx).coerceIn(0, w - 1)]
+                            if (zz.isFinite() && zz > 0.08f && zz < m) m = zz
+                        }
+                    }
+                    z = if (m.isFinite()) m else 0f
+                }
+                if (z > 0.08f) {
+                    val zr = z.toDouble() * zRatio
+                    zOcc[idx] = zr.toFloat()
+                    occMask[idx] = 1
+                }
+            }
+        }
+
+        val ptsOcc = FloatArray(nPix * 3)
+        for (y in 0 until h) {
+            val ry0 = (y - cyRgbEff) / fRgbEff
+            for (x in 0 until w) {
+                val idx = y * w + x
+                if (occMask[idx].toInt() == 0) continue
+                val rx0 = (x - cxRgbEff) / fRgbEff
+                val sc = 1.0 / (1.0 + k1Rgb * (rx0 * rx0 + ry0 * ry0))
+                val zr = zOcc[idx].toDouble()
+                ptsOcc[3 * idx] = (rx0 * sc * zr).toFloat()
+                ptsOcc[3 * idx + 1] = (ry0 * sc * zr).toFloat()
+                ptsOcc[3 * idx + 2] = zr.toFloat()
+            }
+        }
+        return Pair(ptsOcc, occMask)
+    }
+
+    private fun buildThermalOcclusionZBuffer(
+        ptsOcc: FloatArray,
+        occMask: ByteArray,
+        nPix: Int,
+        p9: DoubleArray,
+        dist4: DoubleArray,
+    ): FloatArray {
+        val fTh = p9[0]; val cxTh = p9[1]; val cyTh = p9[2]
+        val rRig = eulerRotMat(p9[3], p9[4], p9[5])
+        val r00 = rRig[0][0]; val r01 = rRig[0][1]; val r02 = rRig[0][2]
+        val r10 = rRig[1][0]; val r11 = rRig[1][1]; val r12 = rRig[1][2]
+        val r20 = rRig[2][0]; val r21 = rRig[2][1]; val r22 = rRig[2][2]
+        val tx = p9[6]; val ty = p9[7]; val tz = p9[8]
+        val k1 = if (dist4.size > 0) dist4[0] else 0.0
+        val k2 = if (dist4.size > 1) dist4[1] else 0.0
+        val p1 = if (dist4.size > 2) dist4[2] else 0.0
+        val p2 = if (dist4.size > 3) dist4[3] else 0.0
+
+        val zb = FloatArray(RAW_PIXELS) { 1e6f }
+        for (p in 0 until nPix) {
+            if (occMask[p].toInt() == 0) continue
+            val pz = ptsOcc[3 * p + 2].toDouble()
+            if (pz <= 0.08) continue
+            val px = ptsOcc[3 * p].toDouble()
+            val py = ptsOcc[3 * p + 1].toDouble()
+            val prz = r20 * px + r21 * py + r22 * pz
+            val ptz = prz + tz
+            if (prz <= 0.08 || ptz <= 0.08) continue
+            val ptx = r00 * px + r01 * py + r02 * pz + tx
+            val pty = r10 * px + r11 * py + r12 * pz + ty
+            val xn = ptx / ptz
+            val yn = pty / ptz
+            val r2 = xn * xn + yn * yn
+            if (r2 > 0.65) continue
+            val rad = 1.0 + k1 * r2 + k2 * r2 * r2
+            val xd = xn * rad + 2.0 * p1 * xn * yn + p2 * (r2 + 2.0 * xn * xn)
+            val yd = yn * rad + p1 * (r2 + 2.0 * yn * yn) + 2.0 * p2 * xn * yn
+            val u = fTh * xd + cxTh
+            val v = fTh * yd + cyTh
+            if (u < 0.5 || u > RAW_W - 1.5 || v < 0.5 || v > RAW_H - 1.5) continue
+            val ui = u.roundToInt().coerceIn(0, RAW_W - 1)
+            val vi = v.roundToInt().coerceIn(0, RAW_H - 1)
+            val zbIdx = vi * RAW_W + ui
+            if (ptz < zb[zbIdx]) zb[zbIdx] = ptz.toFloat()
+        }
+        return erodeMin5x5(zb, RAW_H, RAW_W)
     }
 
     private fun sobelMag(gray: FloatArray, h: Int, w: Int): FloatArray {
@@ -764,6 +1217,10 @@ object ThermalGeometryEngine {
         dist4: DoubleArray,
         h: Int = MOGE_OUT_H,
         w: Int = MOGE_OUT_W,
+        depthSafeAll: Array<FloatArray>? = null,
+        fMogeAll: DoubleArray? = null,
+        rgbCalib: RgbCalibration = RgbCalibration(),
+        optimizeBaseline: Boolean = true,
     ): F3OptimizationResult {
         val fTh = baseP9[0]
         val cxTh = baseP9[1]
@@ -778,25 +1235,76 @@ object ThermalGeometryEngine {
         val sCount = ptsCalAll.size
         val perViewP9 = Array(sCount) { baseP9.copyOf() }
         val accepted = BooleanArray(sCount)
-        val maxSamples = ((h + 1) / 2) * ((w + 1) / 2)
-        val xs = FloatArray(maxSamples)
-        val ys = FloatArray(maxSamples)
-        val rgbGray = FloatArray(h * w)
+        val stride = 4
+        val gh = (h + stride - 1) / stride
+        val gw = (w + stride - 1) / stride
+        val gridN = gh * gw
+
+        val ptsOccX = FloatArray(gridN)
+        val ptsOccY = FloatArray(gridN)
+        val ptsOccZ = FloatArray(gridN)
+        val occSubMask = ByteArray(gridN)
+        val graySub = FloatArray(gridN)
+        val invZSub = FloatArray(gridN)
+        val combE = FloatArray(gridN)
+        val uBuf = DoubleArray(gridN)
+        val vBuf = DoubleArray(gridN)
+        val zBuf = FloatArray(gridN)
+        val okBuf = ByteArray(gridN)
+        val zb = FloatArray(RAW_PIXELS)
+
         val thNorm = FloatArray(RAW_PIXELS)
+        val teNorm = FloatArray(RAW_PIXELS)
 
         for (vIdx in 0 until sCount) {
-            val ptsCal = ptsCalAll[vIdx]
-            val mask = validMasks[vIdx]
             val rgb = rgbU8All[vIdx]
             val rawT = rawTempsAll[vIdx]
-
-            for (i in 0 until h * w) {
-                val r = (rgb[3 * i].toInt() and 0xFF).toFloat()
-                val g = (rgb[3 * i + 1].toInt() and 0xFF).toFloat()
-                val b = (rgb[3 * i + 2].toInt() and 0xFF).toFloat()
-                rgbGray[i] = 0.299f * r + 0.587f * g + 0.114f * b
+            val ptsOccFull: FloatArray
+            val occMaskFull: ByteArray
+            if (depthSafeAll != null && fMogeAll != null && vIdx < depthSafeAll.size) {
+                val occ = buildHoleFreeOcclusionPts(depthSafeAll[vIdx], h, w, fMogeAll[vIdx], rgbCalib)
+                ptsOccFull = occ.first
+                occMaskFull = occ.second
+            } else {
+                ptsOccFull = ptsCalAll[vIdx]
+                occMaskFull = validMasks[vIdx]
             }
-            val re = sobelMag(rgbGray, h, w)
+
+            for (gy in 0 until gh) {
+                val y = min(h - 1, gy * stride)
+                for (gx in 0 until gw) {
+                    val x = min(w - 1, gx * stride)
+                    val sIdx = gy * gw + gx
+                    val fIdx = y * w + x
+                    val r = (rgb[3 * fIdx].toInt() and 0xFF).toFloat()
+                    val g = (rgb[3 * fIdx + 1].toInt() and 0xFF).toFloat()
+                    val b = (rgb[3 * fIdx + 2].toInt() and 0xFF).toFloat()
+                    graySub[sIdx] = 0.299f * r + 0.587f * g + 0.114f * b
+
+                    val ok = occMaskFull[fIdx].toInt() != 0 && ptsOccFull[3 * fIdx + 2] > 0.08f
+                    if (ok) {
+                        ptsOccX[sIdx] = ptsOccFull[3 * fIdx]
+                        ptsOccY[sIdx] = ptsOccFull[3 * fIdx + 1]
+                        ptsOccZ[sIdx] = ptsOccFull[3 * fIdx + 2]
+                        occSubMask[sIdx] = 1
+                        invZSub[sIdx] = 1.0f / max(ptsOccZ[sIdx], 0.1f)
+                    } else {
+                        ptsOccX[sIdx] = 0f; ptsOccY[sIdx] = 0f; ptsOccZ[sIdx] = 0f
+                        occSubMask[sIdx] = 0
+                        invZSub[sIdx] = 0f
+                    }
+                }
+            }
+
+            val re = sobelMag(boxSmooth3x3(graySub, gh, gw), gh, gw)
+            val ze = sobelMag(boxSmooth3x3(invZSub, gh, gw), gh, gw)
+            val p98R = max(percentileOf(re, 98.0), 1e-6f)
+            val p98Z = max(percentileOf(ze, 98.0), 1e-6f)
+            for (k in 0 until gridN) {
+                val rn = (re[k] / p98R).coerceIn(0f, 2f)
+                val zn = (ze[k] / p98Z).coerceIn(0f, 2f)
+                combE[k] = max(rn, zn)
+            }
 
             val tMin = percentileOf(rawT, 1.0)
             val tMax = percentileOf(rawT, 99.0)
@@ -804,94 +1312,119 @@ object ThermalGeometryEngine {
             for (i in 0 until RAW_PIXELS) {
                 thNorm[i] = (((rawT[i] - tMin) / tSpan) * 255f).coerceIn(0f, 255f)
             }
-            val te = sobelMag(thNorm, RAW_H, RAW_W)
+            val teRaw = sobelMag(boxSmooth3x3(thNorm, RAW_H, RAW_W), RAW_H, RAW_W)
+            val p98T = max(percentileOf(teRaw, 98.0), 1e-6f)
+            for (i in 0 until RAW_PIXELS) {
+                teNorm[i] = (teRaw[i] / p98T).coerceIn(0f, 2f)
+            }
 
-            fun scoreRot(r3: DoubleArray): Double {
-                val rot = eulerRotMat(r3[0], r3[1], r3[2])
+            fun scorePose(p6: DoubleArray): Double {
+                val rot = eulerRotMat(p6[0], p6[1], p6[2])
                 val r00 = rot[0][0]; val r01 = rot[0][1]; val r02 = rot[0][2]
                 val r10 = rot[1][0]; val r11 = rot[1][1]; val r12 = rot[1][2]
                 val r20 = rot[2][0]; val r21 = rot[2][1]; val r22 = rot[2][2]
-                val tx = tRig[0]; val ty = tRig[1]; val tz = tRig[2]
-                var n = 0
-                var y = 0
-                while (y < h) {
-                    var x = 0
-                    while (x < w) {
-                        val i = y * w + x
-                        if (mask[i].toInt() != 0) {
-                            val pz = ptsCal[3 * i + 2].toDouble()
-                            if (pz > 0.08) {
-                                val px = ptsCal[3 * i].toDouble()
-                                val py = ptsCal[3 * i + 1].toDouble()
-                                val prz = r20 * px + r21 * py + r22 * pz
-                                if (prz > 0.08) {
-                                    val ptz = prz + tz
-                                    if (ptz > 0.08) {
-                                        val ptx = r00 * px + r01 * py + r02 * pz + tx
-                                        val pty = r10 * px + r11 * py + r12 * pz + ty
-                                        val xn = ptx / ptz
-                                        val yn = pty / ptz
-                                        val r2Raw = xn * xn + yn * yn
-                                        if (r2Raw <= 0.65) {
-                                            val rad = 1.0 + k1 * r2Raw + k2 * r2Raw * r2Raw
-                                            val xd = xn * rad + 2.0 * p1 * xn * yn + p2 * (r2Raw + 2.0 * xn * xn)
-                                            val yd = yn * rad + p1 * (r2Raw + 2.0 * yn * yn) + 2.0 * p2 * xn * yn
-                                            val u = fTh * xd + cxTh
-                                            val v = fTh * yd + cyTh
-                                            if (u >= 0.5 && u <= RAW_W - 1.5 && v >= 0.5 && v <= RAW_H - 1.5) {
-                                                xs[n] = re[i]
-                                                ys[n] = bilinearSample(te, RAW_H, RAW_W, u, v)
-                                                n++
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        x += 2
-                    }
-                    y += 2
+                val tx = p6[3]; val ty = p6[4]; val tz = p6[5]
+                zb.fill(1e6f)
+                var okCnt = 0
+                for (k in 0 until gridN) {
+                    okBuf[k] = 0
+                    if (occSubMask[k].toInt() == 0) continue
+                    val px = ptsOccX[k].toDouble()
+                    val py = ptsOccY[k].toDouble()
+                    val pz = ptsOccZ[k].toDouble()
+                    val prz = r20 * px + r21 * py + r22 * pz
+                    val ptz = prz + tz
+                    if (prz <= 0.08 || ptz <= 0.08) continue
+                    val ptx = r00 * px + r01 * py + r02 * pz + tx
+                    val pty = r10 * px + r11 * py + r12 * pz + ty
+                    val xn = ptx / ptz
+                    val yn = pty / ptz
+                    val r2Raw = xn * xn + yn * yn
+                    if (r2Raw > 0.65) continue
+                    val rad = 1.0 + k1 * r2Raw + k2 * r2Raw * r2Raw
+                    val xd = xn * rad + 2.0 * p1 * xn * yn + p2 * (r2Raw + 2.0 * xn * xn)
+                    val yd = yn * rad + p1 * (r2Raw + 2.0 * yn * yn) + 2.0 * p2 * xn * yn
+                    val u = fTh * xd + cxTh
+                    val v = fTh * yd + cyTh
+                    if (u < 0.5 || u > RAW_W - 1.5 || v < 0.5 || v > RAW_H - 1.5) continue
+                    uBuf[k] = u
+                    vBuf[k] = v
+                    zBuf[k] = ptz.toFloat()
+                    okBuf[k] = 1
+                    okCnt++
+                    val ui = u.roundToInt().coerceIn(0, RAW_W - 1)
+                    val vi = v.roundToInt().coerceIn(0, RAW_H - 1)
+                    val zbIdx = vi * RAW_W + ui
+                    if (ptz < zb[zbIdx]) zb[zbIdx] = ptz.toFloat()
                 }
-                if (n < 500) return -1.0
-                var mx = 0.0
-                var my = 0.0
-                for (k in 0 until n) {
-                    mx += xs[k]
-                    my += ys[k]
+                if (okCnt < 300) return -1.0
+                val zbMin = erodeMin5x5(zb, RAW_H, RAW_W)
+
+                var dot = 0.0
+                var sumT2 = 0.0
+                var sumC2 = 0.0
+                var visCnt = 0
+                for (k in 0 until gridN) {
+                    if (okBuf[k].toInt() == 0) continue
+                    val ui = uBuf[k].roundToInt().coerceIn(0, RAW_W - 1)
+                    val vi = vBuf[k].roundToInt().coerceIn(0, RAW_H - 1)
+                    if (zBuf[k] > zbMin[vi * RAW_W + ui] * 1.10f + 0.06f) continue
+                    val ts = bilinearSample(teNorm, RAW_H, RAW_W, uBuf[k], vBuf[k]).toDouble()
+                    val ce = combE[k].toDouble()
+                    dot += ts * ce
+                    sumT2 += ts * ts
+                    sumC2 += ce * ce
+                    visCnt++
                 }
-                mx /= n.toDouble()
-                my /= n.toDouble()
-                var num = 0.0
-                var ax = 0.0
-                var ay = 0.0
-                for (k in 0 until n) {
-                    val dx = xs[k] - mx
-                    val dy = ys[k] - my
-                    num += dx * dy
-                    ax += dx * dx
-                    ay += dy * dy
-                }
-                return num / (sqrt(ax * ay) + 1e-8)
+                if (visCnt < 300) return -1.0
+                return dot / (sqrt(sumT2 * sumC2) + 1e-6)
             }
 
-            val baseNcc = scoreRot(baseRot)
-            var cur = baseRot.copyOf()
-            var curNcc = baseNcc
-            for (step in doubleArrayOf(0.015, 0.006, 0.0025)) {
-                for (axis in 0 until 3) {
-                    for (dir in intArrayOf(-1, 1)) {
-                        val cand = cur.copyOf()
-                        cand[axis] = (cand[axis] + dir * step).coerceIn(baseRot[axis] - 0.052, baseRot[axis] + 0.052)
-                        val s = scoreRot(cand)
-                        if (s > curNcc) {
-                            curNcc = s
+            val base6 = doubleArrayOf(baseRot[0], baseRot[1], baseRot[2], tRig[0], tRig[1], tRig[2])
+            val baseScore = scorePose(base6)
+            var cur = base6.copyOf()
+            var curScore = baseScore
+
+            if (optimizeBaseline) {
+                val tzCandidates = doubleArrayOf(tRig[2], 0.0)
+                for (tzC in tzCandidates) {
+                    for (tIdx in 0 until 10) {
+                        val txC = -0.24 + tIdx * 0.02
+                        val cand = doubleArrayOf(baseRot[0], baseRot[1], baseRot[2], txC, tRig[1], tzC)
+                        val s = scorePose(cand)
+                        if (s > curScore) {
+                            curScore = s
                             cur = cand
                         }
                     }
                 }
             }
-            if (curNcc > baseNcc + 0.002) {
-                perViewP9[vIdx] = doubleArrayOf(fTh, cxTh, cyTh, cur[0], cur[1], cur[2], tRig[0], tRig[1], tRig[2])
+
+            val stepsList = arrayOf(
+                doubleArrayOf(0.015, 0.015, 0.015, 0.020, 0.012),
+                doubleArrayOf(0.006, 0.006, 0.006, 0.008, 0.005),
+            )
+            val maxAxis = if (optimizeBaseline) 5 else 3
+            for (st in stepsList) {
+                for (axis in 0 until maxAxis) {
+                    for (dir in intArrayOf(-1, 1)) {
+                        val cand = cur.copyOf()
+                        cand[axis] = when (axis) {
+                            0, 1, 2 -> (cand[axis] + dir * st[axis]).coerceIn(baseRot[axis] - 0.06, baseRot[axis] + 0.06)
+                            3 -> (cand[3] + dir * st[3]).coerceIn(-0.28, -0.05)
+                            else -> (cand[4] + dir * st[4]).coerceIn(-0.04, 0.04)
+                        }
+                        val s = scorePose(cand)
+                        if (s > curScore) {
+                            curScore = s
+                            cur = cand
+                        }
+                    }
+                }
+            }
+
+            if (curScore > baseScore + 0.015) {
+                perViewP9[vIdx] = doubleArrayOf(fTh, cxTh, cyTh, cur[0], cur[1], cur[2], cur[3], cur[4], cur[5])
                 accepted[vIdx] = true
             } else {
                 perViewP9[vIdx] = baseP9.copyOf()
@@ -1711,6 +2244,249 @@ object ThermalGeometryEngine {
     // Dual-Tier Radiometric Thermal Mesh Fusion (Multi-View & Single-View)
     // -------------------------------------------------------------------------
 
+    private class ViewGridMesh(
+        val positions: FloatArray,
+        val normals: FloatArray,
+        val colorsRgbU8: ByteArray,
+        val indices: IntArray,
+        val srcMap: IntArray,
+    )
+
+    private class ThermalOnlySubmesh(
+        val positions: FloatArray,
+        val normals: FloatArray,
+        val colorsU8: ByteArray,
+        val indices: IntArray,
+    )
+
+    private fun buildViewGridMesh(
+        uv: UnprojectedView,
+        tr: ViewTransform,
+        meshStride: Int,
+        vertOffset: Int,
+        panoCrop: Boolean,
+    ): ViewGridMesh {
+        val ghS = (uv.h + meshStride - 1) / meshStride
+        val gwS = (uv.w + meshStride - 1) / meshStride
+        val gridN = ghS * gwS
+        val gPos = FloatArray(gridN * 3)
+        val gCol = ByteArray(gridN * 3)
+        val gOk = ByteArray(gridN)
+        val depths = FloatArray(gridN)
+        var depthCnt = 0
+
+        for (r in 0 until ghS) {
+            val y = r * meshStride
+            val vNorm = y.toDouble() / max(1, uv.h - 1).toDouble()
+            for (c in 0 until gwS) {
+                val x = c * meshStride
+                val uNorm = x.toDouble() / max(1, uv.w - 1).toDouble()
+                val srcIdx = y * uv.w + x
+                val gIdx = r * gwS + c
+                if (uv.validMask[srcIdx].toInt() == 0) continue
+                val d = uv.depthSafe[srcIdx]
+                val px = uv.ptsGridGltf[3 * srcIdx].toDouble()
+                val py = uv.ptsGridGltf[3 * srcIdx + 1].toDouble()
+                val pz = uv.ptsGridGltf[3 * srcIdx + 2].toDouble()
+                var wx = tr.sTot * (tr.rTot[0][0] * px + tr.rTot[0][1] * py + tr.rTot[0][2] * pz) + tr.tTot[0]
+                var wy = tr.sTot * (tr.rTot[1][0] * px + tr.rTot[1][1] * py + tr.rTot[1][2] * pz) + tr.tTot[1]
+                var wz = tr.sTot * (tr.rTot[2][0] * px + tr.rTot[2][1] * py + tr.rTot[2][2] * pz) + tr.tTot[2]
+                if (tr.smoothD != null) {
+                    val warp = sampleGridWarp(tr.smoothD, tr.gh, tr.gw, uNorm, vNorm)
+                    wx += warp[0]; wy += warp[1]; wz += warp[2]
+                }
+                if (panoCrop && (hypot(wx, wz) > PANO_R_MAX_M || wy < PANO_Y_MIN_M || wy > PANO_Y_MAX_M)) continue
+                gPos[3 * gIdx] = wx.toFloat()
+                gPos[3 * gIdx + 1] = wy.toFloat()
+                gPos[3 * gIdx + 2] = wz.toFloat()
+                gCol[3 * gIdx] = uv.rgbU8[3 * srcIdx]
+                gCol[3 * gIdx + 1] = uv.rgbU8[3 * srcIdx + 1]
+                gCol[3 * gIdx + 2] = uv.rgbU8[3 * srcIdx + 2]
+                gOk[gIdx] = 1
+                depths[depthCnt++] = d
+            }
+        }
+
+        val medD = medianOf(depths, depthCnt) * abs(tr.sTot)
+        val jumpMax = max(0.02, (0.032 + 0.005 * meshStride) * medD)
+        val rawTris = IntArray((ghS - 1).coerceAtLeast(0) * (gwS - 1).coerceAtLeast(0) * 6)
+        var rawTriLen = 0
+        val used = ByteArray(gridN)
+
+        fun edgeDist(a: Int, b: Int): Double {
+            val dx = (gPos[3 * b] - gPos[3 * a]).toDouble()
+            val dy = (gPos[3 * b + 1] - gPos[3 * a + 1]).toDouble()
+            val dz = (gPos[3 * b + 2] - gPos[3 * a + 2]).toDouble()
+            return sqrt(dx * dx + dy * dy + dz * dz)
+        }
+
+        for (r in 0 until ghS - 1) {
+            for (c in 0 until gwS - 1) {
+                val i00 = r * gwS + c
+                val i01 = i00 + 1
+                val i10 = i00 + gwS
+                val i11 = i10 + 1
+                if (gOk[i00].toInt() == 0 || gOk[i01].toInt() == 0 || gOk[i10].toInt() == 0 || gOk[i11].toInt() == 0) continue
+                val maxE = maxOf(
+                    edgeDist(i00, i01),
+                    edgeDist(i10, i11),
+                    edgeDist(i00, i10),
+                    edgeDist(i01, i11),
+                    edgeDist(i00, i11),
+                    edgeDist(i01, i10),
+                )
+                if (!(maxE > 1e-7 && maxE <= jumpMax)) continue
+                rawTris[rawTriLen++] = i00; rawTris[rawTriLen++] = i10; rawTris[rawTriLen++] = i01
+                rawTris[rawTriLen++] = i01; rawTris[rawTriLen++] = i10; rawTris[rawTriLen++] = i11
+                used[i00] = 1; used[i01] = 1; used[i10] = 1; used[i11] = 1
+            }
+        }
+
+        val remap = IntArray(gridN) { -1 }
+        var vc = 0
+        for (i in 0 until gridN) {
+            if (used[i].toInt() != 0) remap[i] = vc++
+        }
+        val pArr = FloatArray(vc * 3)
+        val cArr = ByteArray(vc * 3)
+        val srcMap = IntArray(vc)
+        for (r in 0 until ghS) {
+            for (c in 0 until gwS) {
+                val i = r * gwS + c
+                val v = remap[i]
+                if (v < 0) continue
+                pArr[3 * v] = gPos[3 * i]; pArr[3 * v + 1] = gPos[3 * i + 1]; pArr[3 * v + 2] = gPos[3 * i + 2]
+                cArr[3 * v] = gCol[3 * i]; cArr[3 * v + 1] = gCol[3 * i + 1]; cArr[3 * v + 2] = gCol[3 * i + 2]
+                srcMap[v] = (r * meshStride) * uv.w + (c * meshStride)
+            }
+        }
+        val fArr = IntArray(rawTriLen)
+        for (t in 0 until rawTriLen) fArr[t] = remap[rawTris[t]] + vertOffset
+
+        val nAcc = DoubleArray(vc * 3)
+        var t = 0
+        while (t < rawTriLen) {
+            val a = remap[rawTris[t]]
+            val b = remap[rawTris[t + 1]]
+            val c = remap[rawTris[t + 2]]
+            val abx = (pArr[3 * b] - pArr[3 * a]).toDouble()
+            val aby = (pArr[3 * b + 1] - pArr[3 * a + 1]).toDouble()
+            val abz = (pArr[3 * b + 2] - pArr[3 * a + 2]).toDouble()
+            val acx = (pArr[3 * c] - pArr[3 * a]).toDouble()
+            val acy = (pArr[3 * c + 1] - pArr[3 * a + 1]).toDouble()
+            val acz = (pArr[3 * c + 2] - pArr[3 * a + 2]).toDouble()
+            val fx = aby * acz - abz * acy
+            val fy = abz * acx - abx * acz
+            val fz = abx * acy - aby * acx
+            nAcc[3 * a] += fx; nAcc[3 * a + 1] += fy; nAcc[3 * a + 2] += fz
+            nAcc[3 * b] += fx; nAcc[3 * b + 1] += fy; nAcc[3 * b + 2] += fz
+            nAcc[3 * c] += fx; nAcc[3 * c + 1] += fy; nAcc[3 * c + 2] += fz
+            t += 3
+        }
+        val nArr = FloatArray(vc * 3)
+        for (v in 0 until vc) {
+            var nx = nAcc[3 * v]; var ny = nAcc[3 * v + 1]; var nz = nAcc[3 * v + 2]
+            val nl = sqrt(nx * nx + ny * ny + nz * nz).let { if (it > 0.0) it else 1.0 }
+            nx /= nl; ny /= nl; nz /= nl
+            if (nx * (tr.tTot[0] - pArr[3 * v]) + ny * (tr.tTot[1] - pArr[3 * v + 1]) + nz * (tr.tTot[2] - pArr[3 * v + 2]) < 0.0) {
+                nx = -nx; ny = -ny; nz = -nz
+            }
+            nArr[3 * v] = nx.toFloat()
+            nArr[3 * v + 1] = ny.toFloat()
+            nArr[3 * v + 2] = nz.toFloat()
+        }
+        return ViewGridMesh(pArr, nArr, cArr, fArr, srcMap)
+    }
+
+    private fun buildFusedColorsU8(colorsRgbU8: ByteArray, colorsThermalU8: ByteArray, tempC: FloatArray): ByteArray {
+        val totalVerts = tempC.size
+        val out = ByteArray(totalVerts * 3)
+        for (v in 0 until totalVerts) {
+            if (tempC[v].isFinite()) {
+                out[3 * v] = colorsThermalU8[3 * v]
+                out[3 * v + 1] = colorsThermalU8[3 * v + 1]
+                out[3 * v + 2] = colorsThermalU8[3 * v + 2]
+            } else {
+                out[3 * v] = colorsRgbU8[3 * v]
+                out[3 * v + 1] = colorsRgbU8[3 * v + 1]
+                out[3 * v + 2] = colorsRgbU8[3 * v + 2]
+            }
+        }
+        return out
+    }
+
+    private fun extractThermalOnlySubmesh(
+        positions: FloatArray,
+        normals: FloatArray,
+        colorsThermalU8: ByteArray,
+        indicesRgb: IntArray,
+        tempC: FloatArray,
+    ): ThermalOnlySubmesh {
+        val totalVerts = positions.size / 3
+        val thFacesTmp = IntArray(indicesRgb.size)
+        var thFaceLen = 0
+        var tIdx = 0
+        while (tIdx < indicesRgb.size) {
+            val a = indicesRgb[tIdx]
+            val b = indicesRgb[tIdx + 1]
+            val c = indicesRgb[tIdx + 2]
+            if (tempC[a].isFinite() && tempC[b].isFinite() && tempC[c].isFinite()) {
+                thFacesTmp[thFaceLen++] = a
+                thFacesTmp[thFaceLen++] = b
+                thFacesTmp[thFaceLen++] = c
+            }
+            tIdx += 3
+        }
+
+        val usedTh = IntArray(totalVerts) { -1 }
+        var thVertCount = 0
+        for (k in 0 until thFaceLen) {
+            val vi = thFacesTmp[k]
+            if (usedTh[vi] < 0) usedTh[vi] = thVertCount++
+        }
+        val thOnlyPositions = FloatArray(thVertCount * 3)
+        val thOnlyNormals = FloatArray(thVertCount * 3)
+        val thOnlyColorsU8 = ByteArray(thVertCount * 3)
+        for (v in 0 until totalVerts) {
+            val tv = usedTh[v]
+            if (tv < 0) continue
+            thOnlyPositions[3 * tv] = positions[3 * v]
+            thOnlyPositions[3 * tv + 1] = positions[3 * v + 1]
+            thOnlyPositions[3 * tv + 2] = positions[3 * v + 2]
+            thOnlyNormals[3 * tv] = normals[3 * v]
+            thOnlyNormals[3 * tv + 1] = normals[3 * v + 1]
+            thOnlyNormals[3 * tv + 2] = normals[3 * v + 2]
+            thOnlyColorsU8[3 * tv] = colorsThermalU8[3 * v]
+            thOnlyColorsU8[3 * tv + 1] = colorsThermalU8[3 * v + 1]
+            thOnlyColorsU8[3 * tv + 2] = colorsThermalU8[3 * v + 2]
+        }
+        val thOnlyIndices = IntArray(thFaceLen) { k -> usedTh[thFacesTmp[k]] }
+        return ThermalOnlySubmesh(thOnlyPositions, thOnlyNormals, thOnlyColorsU8, thOnlyIndices)
+    }
+
+    private fun extractKltRawCvPositions(view: UnprojectedView, kltStride: Int = 4): FloatArray {
+        val kltStepsX = (view.w + kltStride - 1) / kltStride
+        val kltStepsY = (view.h + kltStride - 1) / kltStride
+        val rawCvPositions = FloatArray(kltStepsX * kltStepsY * 3)
+        var ki = 0
+        var ky = 0
+        while (ky < view.h) {
+            var kx = 0
+            while (kx < view.w) {
+                val p = ky * view.w + kx
+                if (view.validMask[p].toInt() != 0) {
+                    rawCvPositions[3 * ki] = view.ptsGridCv[3 * p]
+                    rawCvPositions[3 * ki + 1] = view.ptsGridCv[3 * p + 1]
+                    rawCvPositions[3 * ki + 2] = view.ptsGridCv[3 * p + 2]
+                }
+                ki++
+                kx += kltStride
+            }
+            ky += kltStride
+        }
+        return rawCvPositions
+    }
+
     fun fuseDualTierThermalMesh(
         unprojViews: List<UnprojectedView>,
         fusionRes: MultiViewFusionResult,
@@ -1755,6 +2531,10 @@ object ThermalGeometryEngine {
                 dist4 = dist4,
                 h = unprojViews[0].h,
                 w = unprojViews[0].w,
+                depthSafeAll = Array(sCount) { unprojViews[it].depthSafe },
+                fMogeAll = fMogeAll,
+                rgbCalib = rgbCalib,
+                optimizeBaseline = true,
             ).perViewP9
         } else {
             Array(sCount) { baseCalib.params9.copyOf() }
@@ -1770,144 +2550,13 @@ object ThermalGeometryEngine {
         var vertOffset = 0
 
         for (s in 0 until sCount) {
-            val uv = unprojViews[s]
-            val tr = fusionRes.viewTransforms[s]
-            val ghS = (uv.h + meshStride - 1) / meshStride
-            val gwS = (uv.w + meshStride - 1) / meshStride
-            val gridN = ghS * gwS
-            val gPos = FloatArray(gridN * 3)
-            val gCol = ByteArray(gridN * 3)
-            val gOk = ByteArray(gridN)
-            val depths = FloatArray(gridN)
-            var depthCnt = 0
-
-            for (r in 0 until ghS) {
-                val y = r * meshStride
-                val vNorm = y.toDouble() / max(1, uv.h - 1).toDouble()
-                for (c in 0 until gwS) {
-                    val x = c * meshStride
-                    val uNorm = x.toDouble() / max(1, uv.w - 1).toDouble()
-                    val srcIdx = y * uv.w + x
-                    val gIdx = r * gwS + c
-                    if (uv.validMask[srcIdx].toInt() == 0) continue
-                    val d = uv.depthSafe[srcIdx]
-                    val px = uv.ptsGridGltf[3 * srcIdx].toDouble()
-                    val py = uv.ptsGridGltf[3 * srcIdx + 1].toDouble()
-                    val pz = uv.ptsGridGltf[3 * srcIdx + 2].toDouble()
-                    var wx = tr.sTot * (tr.rTot[0][0] * px + tr.rTot[0][1] * py + tr.rTot[0][2] * pz) + tr.tTot[0]
-                    var wy = tr.sTot * (tr.rTot[1][0] * px + tr.rTot[1][1] * py + tr.rTot[1][2] * pz) + tr.tTot[1]
-                    var wz = tr.sTot * (tr.rTot[2][0] * px + tr.rTot[2][1] * py + tr.rTot[2][2] * pz) + tr.tTot[2]
-                    if (tr.smoothD != null) {
-                        val warp = sampleGridWarp(tr.smoothD, tr.gh, tr.gw, uNorm, vNorm)
-                        wx += warp[0]; wy += warp[1]; wz += warp[2]
-                    }
-                    if (panoCrop && (hypot(wx, wz) > PANO_R_MAX_M || wy < PANO_Y_MIN_M || wy > PANO_Y_MAX_M)) continue
-                    gPos[3 * gIdx] = wx.toFloat()
-                    gPos[3 * gIdx + 1] = wy.toFloat()
-                    gPos[3 * gIdx + 2] = wz.toFloat()
-                    gCol[3 * gIdx] = uv.rgbU8[3 * srcIdx]
-                    gCol[3 * gIdx + 1] = uv.rgbU8[3 * srcIdx + 1]
-                    gCol[3 * gIdx + 2] = uv.rgbU8[3 * srcIdx + 2]
-                    gOk[gIdx] = 1
-                    depths[depthCnt++] = d
-                }
-            }
-
-            val medD = medianOf(depths, depthCnt) * abs(tr.sTot)
-            val jumpMax = max(0.02, (0.032 + 0.005 * meshStride) * medD)
-            val rawTris = IntArray((ghS - 1).coerceAtLeast(0) * (gwS - 1).coerceAtLeast(0) * 6)
-            var rawTriLen = 0
-            val used = ByteArray(gridN)
-
-            fun edgeDist(a: Int, b: Int): Double {
-                val dx = (gPos[3 * b] - gPos[3 * a]).toDouble()
-                val dy = (gPos[3 * b + 1] - gPos[3 * a + 1]).toDouble()
-                val dz = (gPos[3 * b + 2] - gPos[3 * a + 2]).toDouble()
-                return sqrt(dx * dx + dy * dy + dz * dz)
-            }
-
-            for (r in 0 until ghS - 1) {
-                for (c in 0 until gwS - 1) {
-                    val i00 = r * gwS + c
-                    val i01 = i00 + 1
-                    val i10 = i00 + gwS
-                    val i11 = i10 + 1
-                    if (gOk[i00].toInt() == 0 || gOk[i01].toInt() == 0 || gOk[i10].toInt() == 0 || gOk[i11].toInt() == 0) continue
-                    val maxE = maxOf(
-                        edgeDist(i00, i01),
-                        edgeDist(i10, i11),
-                        edgeDist(i00, i10),
-                        edgeDist(i01, i11),
-                        edgeDist(i00, i11),
-                        edgeDist(i01, i10),
-                    )
-                    if (!(maxE > 1e-7 && maxE <= jumpMax)) continue
-                    rawTris[rawTriLen++] = i00; rawTris[rawTriLen++] = i10; rawTris[rawTriLen++] = i01
-                    rawTris[rawTriLen++] = i01; rawTris[rawTriLen++] = i10; rawTris[rawTriLen++] = i11
-                    used[i00] = 1; used[i01] = 1; used[i10] = 1; used[i11] = 1
-                }
-            }
-
-            val remap = IntArray(gridN) { -1 }
-            var vc = 0
-            for (i in 0 until gridN) {
-                if (used[i].toInt() != 0) remap[i] = vc++
-            }
-            val pArr = FloatArray(vc * 3)
-            val cArr = ByteArray(vc * 3)
-            val srcMap = IntArray(vc)
-            for (r in 0 until ghS) {
-                for (c in 0 until gwS) {
-                    val i = r * gwS + c
-                    val v = remap[i]
-                    if (v < 0) continue
-                    pArr[3 * v] = gPos[3 * i]; pArr[3 * v + 1] = gPos[3 * i + 1]; pArr[3 * v + 2] = gPos[3 * i + 2]
-                    cArr[3 * v] = gCol[3 * i]; cArr[3 * v + 1] = gCol[3 * i + 1]; cArr[3 * v + 2] = gCol[3 * i + 2]
-                    srcMap[v] = (r * meshStride) * uv.w + (c * meshStride)
-                }
-            }
-            val fArr = IntArray(rawTriLen)
-            for (t in 0 until rawTriLen) fArr[t] = remap[rawTris[t]] + vertOffset
-
-            val nAcc = DoubleArray(vc * 3)
-            var t = 0
-            while (t < rawTriLen) {
-                val a = remap[rawTris[t]]
-                val b = remap[rawTris[t + 1]]
-                val c = remap[rawTris[t + 2]]
-                val abx = (pArr[3 * b] - pArr[3 * a]).toDouble()
-                val aby = (pArr[3 * b + 1] - pArr[3 * a + 1]).toDouble()
-                val abz = (pArr[3 * b + 2] - pArr[3 * a + 2]).toDouble()
-                val acx = (pArr[3 * c] - pArr[3 * a]).toDouble()
-                val acy = (pArr[3 * c + 1] - pArr[3 * a + 1]).toDouble()
-                val acz = (pArr[3 * c + 2] - pArr[3 * a + 2]).toDouble()
-                val fx = aby * acz - abz * acy
-                val fy = abz * acx - abx * acz
-                val fz = abx * acy - aby * acx
-                nAcc[3 * a] += fx; nAcc[3 * a + 1] += fy; nAcc[3 * a + 2] += fz
-                nAcc[3 * b] += fx; nAcc[3 * b + 1] += fy; nAcc[3 * b + 2] += fz
-                nAcc[3 * c] += fx; nAcc[3 * c + 1] += fy; nAcc[3 * c + 2] += fz
-                t += 3
-            }
-            val nArr = FloatArray(vc * 3)
-            for (v in 0 until vc) {
-                var nx = nAcc[3 * v]; var ny = nAcc[3 * v + 1]; var nz = nAcc[3 * v + 2]
-                val nl = sqrt(nx * nx + ny * ny + nz * nz).let { if (it > 0.0) it else 1.0 }
-                nx /= nl; ny /= nl; nz /= nl
-                if (nx * (tr.tTot[0] - pArr[3 * v]) + ny * (tr.tTot[1] - pArr[3 * v + 1]) + nz * (tr.tTot[2] - pArr[3 * v + 2]) < 0.0) {
-                    nx = -nx; ny = -ny; nz = -nz
-                }
-                nArr[3 * v] = nx.toFloat()
-                nArr[3 * v + 1] = ny.toFloat()
-                nArr[3 * v + 2] = nz.toFloat()
-            }
-
-            viewPos.add(pArr)
-            viewNrm.add(nArr)
-            viewColRgb.add(cArr)
-            viewFaces.add(fArr)
-            viewGridVertMap.add(srcMap)
-            vertOffset += vc
+            val grid = buildViewGridMesh(unprojViews[s], fusionRes.viewTransforms[s], meshStride, vertOffset, panoCrop)
+            viewPos.add(grid.positions)
+            viewNrm.add(grid.normals)
+            viewColRgb.add(grid.colorsRgbU8)
+            viewFaces.add(grid.indices)
+            viewGridVertMap.add(grid.srcMap)
+            vertOffset += grid.positions.size / 3
             viewBounds[s + 1] = vertOffset
         }
 
@@ -1932,7 +2581,7 @@ object ThermalGeometryEngine {
             iOff += vf.size
         }
 
-        // 2. Dual-Tier Focal-Harmonized Radiometric Thermal Fusion
+        // 2. Dual-Tier Focal-Harmonized Radiometric Thermal Fusion (Hole-Free Z-Buffer Occlusion)
         val tempC = FloatArray(totalVerts) { Float.NaN }
         val crossTSum = DoubleArray(totalVerts)
         val crossWSum = DoubleArray(totalVerts)
@@ -1957,7 +2606,9 @@ object ThermalGeometryEngine {
                 val uvW = unprojViews[i].w
                 val validMask = unprojViews[i].validMask
 
-                val zb = FloatArray(RAW_PIXELS) { 1e6f }
+                val (ptsOcc, occMask) = buildHoleFreeOcclusionPts(unprojViews[i].depthSafe, uvH, uvW, fMogeAll[i], rgbCalib)
+                val zbMin = buildThermalOcclusionZBuffer(ptsOcc, occMask, uvH * uvW, p9, dist4)
+
                 val uArr = FloatArray(uvH * uvW) { -10f }
                 val vArr = FloatArray(uvH * uvW) { -10f }
                 val zThArr = FloatArray(uvH * uvW) { 1e6f }
@@ -1990,13 +2641,8 @@ object ThermalGeometryEngine {
                     vArr[p] = v.toFloat()
                     zThArr[p] = ptz.toFloat()
                     fovFlag[p] = 1
-                    val ui = u.roundToInt().coerceIn(0, RAW_W - 1)
-                    val vi = v.roundToInt().coerceIn(0, RAW_H - 1)
-                    val zbIdx = vi * RAW_W + ui
-                    if (ptz < zb[zbIdx]) zb[zbIdx] = ptz.toFloat()
                 }
 
-                val zbMin = erodeMin3x3(zb, RAW_H, RAW_W)
                 val a = viewBounds[i]
                 val b = viewBounds[i + 1]
                 val srcMap = viewGridVertMap[i]
@@ -2005,7 +2651,7 @@ object ThermalGeometryEngine {
                     if (fovFlag[sp].toInt() == 0) continue
                     val ui = uArr[sp].roundToInt().coerceIn(0, RAW_W - 1)
                     val vi = vArr[sp].roundToInt().coerceIn(0, RAW_H - 1)
-                    if (zThArr[sp] <= zbMin[vi * RAW_W + ui] * 1.15f + 0.12f) {
+                    if (zThArr[sp] <= zbMin[vi * RAW_W + ui] * 1.10f + 0.06f) {
                         tempC[v] = bilinearSample(rawTemps[i], RAW_H, RAW_W, uArr[sp].toDouble(), vArr[sp].toDouble())
                     }
                 }
@@ -2094,58 +2740,8 @@ object ThermalGeometryEngine {
         }
 
         val colorsThermalU8 = applyIronbowWhiteBg(tempC, tLo, tHi)
-        val colorsFusedU8 = ByteArray(totalVerts * 3)
-        for (v in 0 until totalVerts) {
-            if (tempC[v].isFinite()) {
-                colorsFusedU8[3 * v] = colorsThermalU8[3 * v]
-                colorsFusedU8[3 * v + 1] = colorsThermalU8[3 * v + 1]
-                colorsFusedU8[3 * v + 2] = colorsThermalU8[3 * v + 2]
-            } else {
-                colorsFusedU8[3 * v] = colorsRgbU8[3 * v]
-                colorsFusedU8[3 * v + 1] = colorsRgbU8[3 * v + 1]
-                colorsFusedU8[3 * v + 2] = colorsRgbU8[3 * v + 2]
-            }
-        }
-
-        // 3. Strictly filter 0%-grey Thermal-Only submesh (all 3 vertices must have finite tempC)
-        val thFacesTmp = IntArray(indicesRgb.size)
-        var thFaceLen = 0
-        var tIdx = 0
-        while (tIdx < indicesRgb.size) {
-            val a = indicesRgb[tIdx]
-            val b = indicesRgb[tIdx + 1]
-            val c = indicesRgb[tIdx + 2]
-            if (tempC[a].isFinite() && tempC[b].isFinite() && tempC[c].isFinite()) {
-                thFacesTmp[thFaceLen++] = a
-                thFacesTmp[thFaceLen++] = b
-                thFacesTmp[thFaceLen++] = c
-            }
-            tIdx += 3
-        }
-
-        val usedTh = IntArray(totalVerts) { -1 }
-        var thVertCount = 0
-        for (k in 0 until thFaceLen) {
-            val vi = thFacesTmp[k]
-            if (usedTh[vi] < 0) usedTh[vi] = thVertCount++
-        }
-        val thOnlyPositions = FloatArray(thVertCount * 3)
-        val thOnlyNormals = FloatArray(thVertCount * 3)
-        val thOnlyColorsU8 = ByteArray(thVertCount * 3)
-        for (v in 0 until totalVerts) {
-            val tv = usedTh[v]
-            if (tv < 0) continue
-            thOnlyPositions[3 * tv] = positions[3 * v]
-            thOnlyPositions[3 * tv + 1] = positions[3 * v + 1]
-            thOnlyPositions[3 * tv + 2] = positions[3 * v + 2]
-            thOnlyNormals[3 * tv] = normals[3 * v]
-            thOnlyNormals[3 * tv + 1] = normals[3 * v + 1]
-            thOnlyNormals[3 * tv + 2] = normals[3 * v + 2]
-            thOnlyColorsU8[3 * tv] = colorsThermalU8[3 * v]
-            thOnlyColorsU8[3 * tv + 1] = colorsThermalU8[3 * v + 1]
-            thOnlyColorsU8[3 * tv + 2] = colorsThermalU8[3 * v + 2]
-        }
-        val thOnlyIndices = IntArray(thFaceLen) { k -> usedTh[thFacesTmp[k]] }
+        val colorsFusedU8 = buildFusedColorsU8(colorsRgbU8, colorsThermalU8, tempC)
+        val thSub = extractThermalOnlySubmesh(positions, normals, colorsThermalU8, indicesRgb, tempC)
 
         fun round2(v: Double): Double = (v * 100.0).roundToInt() / 100.0
         val medAbsDt = if (dtDiffs.isNotEmpty()) round2(medianOf(dtDiffs.toDoubleArray())) else null
@@ -2158,26 +2754,30 @@ object ThermalGeometryEngine {
             colorsThermalU8 = colorsThermalU8,
             indicesRgb = indicesRgb,
             tempC = tempC,
-            thOnlyPositions = thOnlyPositions,
-            thOnlyNormals = thOnlyNormals,
-            thOnlyColorsU8 = thOnlyColorsU8,
-            thOnlyIndices = thOnlyIndices,
+            thOnlyPositions = thSub.positions,
+            thOnlyNormals = thSub.normals,
+            thOnlyColorsU8 = thSub.colorsU8,
+            thOnlyIndices = thSub.indices,
             stats = FusionThermalStats(
                 vertexCount = totalVerts,
                 triCountRgb = indicesRgb.size / 3,
-                thOnlyVertCount = thVertCount,
-                triCountThOnly = thOnlyIndices.size / 3,
+                thOnlyVertCount = thSub.positions.size / 3,
+                triCountThOnly = thSub.indices.size / 3,
                 coveragePct = coveragePct,
                 medianAbsDt = medAbsDt,
                 tLo = round2(tLo),
                 tHi = round2(tHi),
             ),
+            usedPerViewP9 = perViewP9,
+            calibratedPtsAll = ptsCalAll,
         )
     }
 
     /**
-     * Calibrated single-view projection using RGB_CALIB + DEPTH_F2_13DOF (+ optional F3 Sobel-NCC).
-     * Builds both the triangulated unlit/radiometric mesh and strided GL point clouds + 2D fused RGB buffer.
+     * Two-stage calibrated single-view projection:
+     * 1) Pre-aligns raw `256x192` thermal data onto the RGB pinhole plane (`preAlignRawThermalToRgb`);
+     * 2) Assigns radiometric temperatures onto MoGe-2 3D geometry via hole-free Z-buffered parallax
+     *    projection (`RGB_CALIB` + `DEPTH_F2_13DOF` + joint baseline/rot structural-edge `F3`).
      */
     fun projectSingleViewThermal(
         view: UnprojectedView,
@@ -2186,6 +2786,7 @@ object ThermalGeometryEngine {
         enableF3: Boolean = true,
         rgbCalib: RgbCalibration = RgbCalibration(),
         baseCalib: DepthF2Calibration = DepthF2Calibration(),
+        invertThermal180: Boolean = false,
     ): SingleViewThermalResult {
         val identityR = arrayOf(
             doubleArrayOf(1.0, 0.0, 0.0),
@@ -2203,7 +2804,15 @@ object ThermalGeometryEngine {
             stageBMedianCm = 0.0,
             stageCMedianCm = 0.0,
         )
-        val rawList = if (rawTempC != null && rawTempC.size >= RAW_PIXELS) listOf(rawTempC) else null
+
+        val validRaw = rawTempC?.takeIf { it.size >= RAW_PIXELS }
+        val preAligned = if (validRaw != null) {
+            preAlignRawThermalToRgb(validRaw, view.h, view.w, rgbCalib, baseCalib, invertThermal180)
+        } else {
+            null
+        }
+        val rawList = if (preAligned != null) listOf(preAligned.rawTempC) else null
+
         val mesh = fuseDualTierThermalMesh(
             unprojViews = listOf(view),
             fusionRes = fusionRes,
@@ -2215,62 +2824,22 @@ object ThermalGeometryEngine {
             baseCalib = baseCalib,
         )
 
-        // Also compute full-grid strided point cloud + 2D fused image for KLT & live OpenGL preview
-        val kltStride = 4
-        val kltStepsX = (view.w + kltStride - 1) / kltStride
-        val kltStepsY = (view.h + kltStride - 1) / kltStride
-        val rawCvPositions = FloatArray(kltStepsX * kltStepsY * 3)
-        var ki = 0
-        var ky = 0
-        while (ky < view.h) {
-            var kx = 0
-            while (kx < view.w) {
-                val p = ky * view.w + kx
-                if (view.validMask[p].toInt() != 0) {
-                    rawCvPositions[3 * ki] = view.ptsGridCv[3 * p]
-                    rawCvPositions[3 * ki + 1] = view.ptsGridCv[3 * p + 1]
-                    rawCvPositions[3 * ki + 2] = view.ptsGridCv[3 * p + 2]
-                }
-                ki++
-                kx += kltStride
-            }
-            ky += kltStride
-        }
-
-        // Convert full-res or mesh vertices to float colors for GLPointRenderer
+        val rawCvPositions = extractKltRawCvPositions(view)
         val nVerts = mesh.positions.size / 3
-        val rgbColorsFloat = FloatArray(nVerts * 3)
-        val fusedColorsFloat = FloatArray(nVerts * 3)
-        for (i in 0 until nVerts * 3) {
-            rgbColorsFloat[i] = (mesh.colorsRgbU8[i].toInt() and 0xFF) / 255.0f
-            fusedColorsFloat[i] = (mesh.colorsFusedU8[i].toInt() and 0xFF) / 255.0f
-        }
-        val nTh = mesh.thOnlyPositions.size / 3
-        val thColorsFloat = FloatArray(nTh * 3)
-        for (i in 0 until nTh * 3) {
-            thColorsFloat[i] = (mesh.thOnlyColorsU8[i].toInt() and 0xFF) / 255.0f
-        }
+        val rgbColorsFloat = FloatArray(nVerts * 3) { i -> (mesh.colorsRgbU8[i].toInt() and 0xFF) / 255.0f }
+        val fusedColorsFloat = FloatArray(nVerts * 3) { i -> (mesh.colorsFusedU8[i].toInt() and 0xFF) / 255.0f }
+        val thColorsFloat = FloatArray(mesh.thOnlyColorsU8.size) { i -> (mesh.thOnlyColorsU8[i].toInt() and 0xFF) / 255.0f }
 
-        // Generate parallax-accurate 2D fused RGB image (w x h x 3)
+        // Generate parallax-accurate 2D fused RGB image (w x h x 3), reusing F3 params and hole-free Z-buffer
         val fused2DRgbU8 = view.rgbU8.copyOf()
         if (rawList != null) {
             val cal = calibrateMogePtsToRgbRays(view.ptsGridCv, view.validMask, view.h, view.w, rgbCalib)
-            val p9 = if (enableF3) {
-                optimizeF3PerViewRot(
-                    arrayOf(cal.ptsCal),
-                    arrayOf(view.validMask),
-                    arrayOf(view.rgbU8),
-                    arrayOf(rawList[0]),
-                    baseCalib.params9,
-                    baseCalib.dist4,
-                    view.h,
-                    view.w,
-                ).perViewP9[0]
-            } else {
-                baseCalib.params9
-            }
+            val ptsCal = mesh.calibratedPtsAll.firstOrNull() ?: cal.ptsCal
+            val p9 = mesh.usedPerViewP9.firstOrNull() ?: baseCalib.params9
+            val (ptsOcc, occMask) = buildHoleFreeOcclusionPts(view.depthSafe, view.h, view.w, cal.fMoge, rgbCalib)
+            val zbMin = buildThermalOcclusionZBuffer(ptsOcc, occMask, view.h * view.w, p9, baseCalib.dist4)
+
             val rRig = eulerRotMat(p9[3], p9[4], p9[5])
-            val zb = FloatArray(RAW_PIXELS) { 1e6f }
             val nPix = view.h * view.w
             val uArr = FloatArray(nPix) { -10f }
             val vArr = FloatArray(nPix) { -10f }
@@ -2278,9 +2847,9 @@ object ThermalGeometryEngine {
             val fovFlag = ByteArray(nPix)
             for (p in 0 until nPix) {
                 if (view.validMask[p].toInt() == 0) continue
-                val px = cal.ptsCal[3 * p].toDouble()
-                val py = cal.ptsCal[3 * p + 1].toDouble()
-                val pz = cal.ptsCal[3 * p + 2].toDouble()
+                val px = ptsCal[3 * p].toDouble()
+                val py = ptsCal[3 * p + 1].toDouble()
+                val pz = ptsCal[3 * p + 2].toDouble()
                 if (pz <= 0.08) continue
                 val prz = rRig[2][0] * px + rRig[2][1] * py + rRig[2][2] * pz
                 val ptz = prz + p9[8]
@@ -2293,17 +2862,13 @@ object ThermalGeometryEngine {
                 vArr[p] = proj.v.toFloat()
                 zThArr[p] = ptz.toFloat()
                 fovFlag[p] = 1
-                val ui = proj.u.roundToInt().coerceIn(0, RAW_W - 1)
-                val vi = proj.v.roundToInt().coerceIn(0, RAW_H - 1)
-                if (ptz < zb[vi * RAW_W + ui]) zb[vi * RAW_W + ui] = ptz.toFloat()
             }
-            val zbMin = erodeMin3x3(zb, RAW_H, RAW_W)
             val span = max(mesh.stats.tHi - mesh.stats.tLo, 0.5)
             for (p in 0 until nPix) {
                 if (fovFlag[p].toInt() == 0) continue
                 val ui = uArr[p].roundToInt().coerceIn(0, RAW_W - 1)
                 val vi = vArr[p].roundToInt().coerceIn(0, RAW_H - 1)
-                if (zThArr[p] <= zbMin[vi * RAW_W + ui] * 1.15f + 0.12f) {
+                if (zThArr[p] <= zbMin[vi * RAW_W + ui] * 1.10f + 0.06f) {
                     val t = bilinearSample(rawList[0], RAW_H, RAW_W, uArr[p].toDouble(), vArr[p].toDouble())
                     val col = ironbowWhiteBgColor((t.toDouble() - mesh.stats.tLo) / span)
                     fused2DRgbU8[3 * p] = col[0].toByte()
@@ -2322,6 +2887,7 @@ object ThermalGeometryEngine {
             thermalOnlyColorsFloat = thColorsFloat,
             fused2DRgbU8 = fused2DRgbU8,
             mesh = mesh,
+            preAlignedThermal = preAligned,
         )
     }
 

@@ -24,6 +24,7 @@ data class BatchProcessingOptions(
     val loopSteps: Int = 16,
     val enableF3: Boolean = true,
     val rotatePortraitRgbCcw: Boolean = true,
+    val preferredAccelerator: InferenceAccelerator? = null,
 )
 
 /**
@@ -194,6 +195,7 @@ object DatasetBatchProcessor {
                     exportTag = datasetItem.name,
                     latitude = latitude,
                     longitude = longitude,
+                    preferredAccelerator = options.preferredAccelerator ?: interpreter.preferredAccelerator,
                     onProgress = onProgress,
                 )
             }
@@ -484,6 +486,7 @@ object DatasetBatchProcessor {
         exportTag: String,
         latitude: Double?,
         longitude: Double?,
+        preferredAccelerator: InferenceAccelerator = ThermalCalibrationManager.getPreferredAccelerator(context),
         onProgress: (current: Int, total: Int, status: String) -> Unit,
     ): TripleReconstructionResult {
         val uniqueCount = orientedUniqueFrames.size
@@ -491,6 +494,7 @@ object DatasetBatchProcessor {
             context = context,
             orientedLandscapeFrames = loopViMInputFrames,
             numSteps = loopSteps,
+            preferredAccelerator = preferredAccelerator,
         ) { status, frac ->
             val pct = (frac * 65f).toInt().coerceIn(1, 65)
             onProgress(pct, 100, status)

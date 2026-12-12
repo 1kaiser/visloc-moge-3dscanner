@@ -80,6 +80,7 @@ data class RadiometricAlignmentSettings(
     val useDepthF2Raw: Boolean = true,
     val enableF3Refinement: Boolean = true,
     val rotatePortraitRgbCcw: Boolean = true,
+    val invertThermal180: Boolean = false,
     val rgbCalib: ThermalGeometryEngine.RgbCalibration = ThermalGeometryEngine.RgbCalibration(),
     val depthF2: ThermalGeometryEngine.DepthF2Calibration = ThermalGeometryEngine.DepthF2Calibration(),
 ) {
@@ -88,6 +89,7 @@ data class RadiometricAlignmentSettings(
         json.put("use_depth_f2_raw", useDepthF2Raw)
         json.put("enable_f3_refinement", enableF3Refinement)
         json.put("rotate_portrait_rgb_ccw", rotatePortraitRgbCcw)
+        json.put("invert_thermal_180", invertThermal180)
         json.put("rgb_fx", rgbCalib.fx)
         json.put("rgb_cx", rgbCalib.cx)
         json.put("rgb_cy", rgbCalib.cy)
@@ -128,6 +130,7 @@ data class RadiometricAlignmentSettings(
                     useDepthF2Raw = json.optBoolean("use_depth_f2_raw", true),
                     enableF3Refinement = json.optBoolean("enable_f3_refinement", true),
                     rotatePortraitRgbCcw = json.optBoolean("rotate_portrait_rgb_ccw", true),
+                    invertThermal180 = json.optBoolean("invert_thermal_180", false),
                     rgbCalib = rgbCalib,
                     depthF2 = ThermalGeometryEngine.DepthF2Calibration(params9, dist4),
                 )
@@ -139,14 +142,40 @@ data class RadiometricAlignmentSettings(
     }
 }
 
+enum class InferenceAccelerator(val prefValue: String, val shortLabel: String) {
+    CPU_XNNPACK("cpu", "CPU"),
+    GPU_OPENCL("gpu", "GPU");
+
+    companion object {
+        fun fromPrefValue(value: String?): InferenceAccelerator =
+            entries.firstOrNull { it.prefValue == value } ?: CPU_XNNPACK
+    }
+}
+
 object ThermalCalibrationManager {
     private const val PREFS_NAME = "moge_thermal_calibration_v2"
     private const val KEY_ACTIVE_CALIBRATION = "active_calibration_json"
     private const val KEY_RADIOMETRIC_SETTINGS = "active_radiometric_settings_v1"
+    private const val KEY_PREFERRED_ACCELERATOR = "preferred_accelerator_v1"
     private const val TAG = "ThermalCalibration"
 
     private var cachedCalibration: ThermalCalibration? = null
     private var cachedRadiometricSettings: RadiometricAlignmentSettings? = null
+    private var cachedPreferredAccelerator: InferenceAccelerator? = null
+
+    fun getPreferredAccelerator(context: Context): InferenceAccelerator {
+        cachedPreferredAccelerator?.let { return it }
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val accel = InferenceAccelerator.fromPrefValue(prefs.getString(KEY_PREFERRED_ACCELERATOR, null))
+        cachedPreferredAccelerator = accel
+        return accel
+    }
+
+    fun savePreferredAccelerator(context: Context, accel: InferenceAccelerator) {
+        cachedPreferredAccelerator = accel
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putString(KEY_PREFERRED_ACCELERATOR, accel.prefValue).apply()
+    }
 
     fun getRadiometricSettings(context: Context): RadiometricAlignmentSettings {
         cachedRadiometricSettings?.let { return it }
