@@ -670,11 +670,7 @@ fun MainScreen(
             isProcessingFrame = isProcessingFrame,
             onRetryModelLoad = { modelLoadRetryTick++ },
             onToggleAccelerator = {
-                val next = if (preferredAccelerator == InferenceAccelerator.CPU_XNNPACK) {
-                    InferenceAccelerator.GPU_OPENCL
-                } else {
-                    InferenceAccelerator.CPU_XNNPACK
-                }
+                val next = preferredAccelerator.next()
                 ThermalCalibrationManager.savePreferredAccelerator(context, next)
                 preferredAccelerator = next
             },
@@ -1055,7 +1051,10 @@ fun MainScreen(
                     renderer.updatePoints(positions, colors, autoFit = true)
                     glViewRef.value?.requestRender()
                 },
-                onDismiss = { isDatasetProcessorOpen = false }
+                onDismiss = {
+                    isDatasetProcessorOpen = false
+                    preferredAccelerator = ThermalCalibrationManager.getPreferredAccelerator(context)
+                }
             )
         }
     } // end outer Box

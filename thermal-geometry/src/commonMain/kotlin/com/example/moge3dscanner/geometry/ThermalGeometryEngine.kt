@@ -132,6 +132,7 @@ object ThermalGeometryEngine {
     data class F3OptimizationResult(
         val perViewP9: Array<DoubleArray>,
         val accepted: BooleanArray,
+        val scores: DoubleArray = DoubleArray(perViewP9.size),
     )
 
     data class PoseExtriIntri(
@@ -210,6 +211,9 @@ object ThermalGeometryEngine {
         val stats: FusionThermalStats,
         val usedPerViewP9: Array<DoubleArray> = emptyArray(),
         val calibratedPtsAll: Array<FloatArray> = emptyArray(),
+        val perViewF3P9: Array<DoubleArray>? = null,
+        val perViewF3Accepted: BooleanArray? = null,
+        val perViewF3Scores: DoubleArray? = null,
     )
 
     data class PreAlignedThermalFrame(
@@ -503,6 +507,34 @@ object ThermalGeometryEngine {
         )
     }
 
+    private fun computeUnprojectFarCap(
+        points: FloatArray,
+        mask: FloatArray?,
+        depthSafe: FloatArray,
+        shift: Double,
+        sc: Double,
+        n: Int,
+    ): Float {
+        val finiteBuf = FloatArray(n)
+        var finiteCount = 0
+        for (i in 0 until n) {
+            if (mask != null && mask[i] <= 0.5f) continue
+            val px = points[3 * i]
+            val py = points[3 * i + 1]
+            val pz = points[3 * i + 2]
+            if (!px.isFinite() || !py.isFinite() || !pz.isFinite()) continue
+            val zc = ((pz.toDouble() + shift) * sc).toFloat()
+            if (zc.isFinite() && zc > MIN_DEPTH_M) {
+                depthSafe[i] = zc
+                finiteBuf[finiteCount++] = zc
+            }
+        }
+        if (finiteCount <= 0) return 50.0f
+        val sorted = finiteBuf.copyOf(finiteCount)
+        sorted.sort()
+        return sorted[((finiteCount - 1) * 0.985).toInt().coerceIn(0, finiteCount - 1)]
+    }
+
     fun safeUnprojectMoGeGltf(
         points: FloatArray,
         normal: FloatArray?,
@@ -512,6 +544,7 @@ object ThermalGeometryEngine {
         h: Int = MOGE_OUT_H,
         w: Int = MOGE_OUT_W,
         alreadyMetric: Boolean = false,
+        includeColorFloats: Boolean = true,
     ): UnprojectedView {
         var shift = 0.0
         var focal = 1.0
@@ -527,45 +560,16 @@ object ThermalGeometryEngine {
         val sc = if (alreadyMetric) 1.0 else metricScale.toDouble()
         val n = h * w
         val depthSafe = FloatArray(n)
-        val validCandidates = ByteArray(n)
-        val finiteBuf = FloatArray(n)
-        var finiteCount = 0
-
-        for (i in 0 until n) {
-            if (mask != null && mask[i] <= 0.5f) continue
-            val px = points[3 * i]
-            val py = points[3 * i + 1]
-            val pz = points[3 * i + 2]
-            if (!px.isFinite() || !py.isFinite() || !pz.isFinite()) continue
-            val zc = ((pz.toDouble() + shift) * sc).toFloat()
-            if (zc.isFinite() && zc > MIN_DEPTH_M) {
-                depthSafe[i] = zc
-                validCandidates[i] = 1
-                finiteBuf[finiteCount++] = zc
-            }
-        }
-
-        val farCap = if (finiteCount > 0) {
-            val sorted = finiteBuf.copyOf(finiteCount)
-            sorted.sort()
-            sorted[((finiteCount - 1) * 0.985).toInt().coerceIn(0, finiteCount - 1)]
-        } else {
-            50.0f
-        }
+        val farCap = computeUnprojectFarCap(points, mask, depthSafe, shift, sc, n)
 
         val validMask = ByteArray(n)
         val ptsGridGltf = FloatArray(n * 3)
         val ptsGridCv = FloatArray(n * 3)
-        val ptsOut = FloatArray(n * 3)
-        val uvsOut = FloatArray(n * 2)
-        val colsOut = FloatArray(n * 3)
         var outCount = 0
 
         for (y in 0 until h) {
-            val vNorm = if (h > 1) y.toFloat() / (h - 1).toFloat() else 0f
             for (x in 0 until w) {
                 val idx = y * w + x
-                if (validCandidates[idx].toInt() == 0) continue
                 val d = depthSafe[idx]
                 if (d <= MIN_DEPTH_M || d > farCap) continue
 
@@ -596,16 +600,33 @@ object ThermalGeometryEngine {
                 ptsGridGltf[3 * idx] = cx
                 ptsGridGltf[3 * idx + 1] = -cy
                 ptsGridGltf[3 * idx + 2] = -cz
-
-                ptsOut[3 * outCount] = cx
-                ptsOut[3 * outCount + 1] = -cy
-                ptsOut[3 * outCount + 2] = -cz
-                uvsOut[2 * outCount] = if (w > 1) x.toFloat() / (w - 1).toFloat() else 0f
-                uvsOut[2 * outCount + 1] = vNorm
-                colsOut[3 * outCount] = (rgbU8[3 * idx].toInt() and 0xFF) / 255.0f
-                colsOut[3 * outCount + 1] = (rgbU8[3 * idx + 1].toInt() and 0xFF) / 255.0f
-                colsOut[3 * outCount + 2] = (rgbU8[3 * idx + 2].toInt() and 0xFF) / 255.0f
                 outCount++
+            }
+        }
+
+        val ptsCamGltf = FloatArray(outCount * 3)
+        val uvs = FloatArray(outCount * 2)
+        val cols = if (includeColorFloats) FloatArray(outCount * 3) else FloatArray(0)
+        var k = 0
+        for (y in 0 until h) {
+            val vNorm = if (h > 1) y.toFloat() / (h - 1).toFloat() else 0f
+            for (x in 0 until w) {
+                val idx = y * w + x
+                if (validMask[idx].toInt() == 0) continue
+                val gOff = 3 * idx
+                val pOff = 3 * k
+                ptsCamGltf[pOff] = ptsGridGltf[gOff]
+                ptsCamGltf[pOff + 1] = ptsGridGltf[gOff + 1]
+                ptsCamGltf[pOff + 2] = ptsGridGltf[gOff + 2]
+                val uvOff = 2 * k
+                uvs[uvOff] = if (w > 1) x.toFloat() / (w - 1).toFloat() else 0f
+                uvs[uvOff + 1] = vNorm
+                if (includeColorFloats) {
+                    cols[pOff] = (rgbU8[gOff].toInt() and 0xFF) / 255.0f
+                    cols[pOff + 1] = (rgbU8[gOff + 1].toInt() and 0xFF) / 255.0f
+                    cols[pOff + 2] = (rgbU8[gOff + 2].toInt() and 0xFF) / 255.0f
+                }
+                k++
             }
         }
 
@@ -622,9 +643,9 @@ object ThermalGeometryEngine {
             shift = shift,
             fovXDeg = fovXDeg,
             fovYDeg = fovYDeg,
-            ptsCamGltf = ptsOut.copyOf(outCount * 3),
-            uvs = uvsOut.copyOf(outCount * 2),
-            cols = colsOut.copyOf(outCount * 3),
+            ptsCamGltf = ptsCamGltf,
+            uvs = uvs,
+            cols = cols,
         )
     }
 
@@ -1068,7 +1089,7 @@ object ThermalGeometryEngine {
 
     fun erodeMin5x5(zbuf: FloatArray, h: Int, w: Int): FloatArray = erodeMin(zbuf, h, w, 2)
 
-    private fun boxSmooth3x3(img: FloatArray, h: Int, w: Int): FloatArray {
+    internal fun boxSmooth3x3(img: FloatArray, h: Int, w: Int): FloatArray {
         val out = FloatArray(h * w)
         for (y in 0 until h) {
             val ym = max(0, y - 1)
@@ -1190,7 +1211,7 @@ object ThermalGeometryEngine {
         return erodeMin5x5(zb, RAW_H, RAW_W)
     }
 
-    private fun sobelMag(gray: FloatArray, h: Int, w: Int): FloatArray {
+    internal fun sobelMag(gray: FloatArray, h: Int, w: Int): FloatArray {
         val out = FloatArray(h * w)
         for (y in 1 until h - 1) {
             val rowM = (y - 1) * w
@@ -1221,12 +1242,8 @@ object ThermalGeometryEngine {
         fMogeAll: DoubleArray? = null,
         rgbCalib: RgbCalibration = RgbCalibration(),
         optimizeBaseline: Boolean = true,
+        initialPerViewP9: Array<DoubleArray>? = null,
     ): F3OptimizationResult {
-        val fTh = baseP9[0]
-        val cxTh = baseP9[1]
-        val cyTh = baseP9[2]
-        val baseRot = doubleArrayOf(baseP9[3], baseP9[4], baseP9[5])
-        val tRig = doubleArrayOf(baseP9[6], baseP9[7], baseP9[8])
         val k1 = if (dist4.size > 0) dist4[0] else 0.0
         val k2 = if (dist4.size > 1) dist4[1] else 0.0
         val p1 = if (dist4.size > 2) dist4[2] else 0.0
@@ -1235,6 +1252,7 @@ object ThermalGeometryEngine {
         val sCount = ptsCalAll.size
         val perViewP9 = Array(sCount) { baseP9.copyOf() }
         val accepted = BooleanArray(sCount)
+        val scores = DoubleArray(sCount)
         val stride = 4
         val gh = (h + stride - 1) / stride
         val gw = (w + stride - 1) / stride
@@ -1257,6 +1275,15 @@ object ThermalGeometryEngine {
         val teNorm = FloatArray(RAW_PIXELS)
 
         for (vIdx in 0 until sCount) {
+            val warmStarted = initialPerViewP9 != null && vIdx < initialPerViewP9.size && initialPerViewP9[vIdx].size == 9
+            val seedP9 = if (warmStarted) initialPerViewP9[vIdx] else baseP9
+            val fTh = if (seedP9[0].isFinite() && seedP9[0] > 0.0) seedP9[0] else baseP9[0]
+            val cxTh = seedP9[1]
+            val cyTh = seedP9[2]
+            val baseRot = doubleArrayOf(seedP9[3], seedP9[4], seedP9[5])
+            val tRig = doubleArrayOf(seedP9[6], seedP9[7], seedP9[8])
+            val angBound = if (warmStarted) 0.035 else 0.06
+
             val rgb = rgbU8All[vIdx]
             val rawT = rawTempsAll[vIdx]
             val ptsOccFull: FloatArray
@@ -1410,7 +1437,7 @@ object ThermalGeometryEngine {
                     for (dir in intArrayOf(-1, 1)) {
                         val cand = cur.copyOf()
                         cand[axis] = when (axis) {
-                            0, 1, 2 -> (cand[axis] + dir * st[axis]).coerceIn(baseRot[axis] - 0.06, baseRot[axis] + 0.06)
+                            0, 1, 2 -> (cand[axis] + dir * st[axis]).coerceIn(baseRot[axis] - angBound, baseRot[axis] + angBound)
                             3 -> (cand[3] + dir * st[3]).coerceIn(-0.28, -0.05)
                             else -> (cand[4] + dir * st[4]).coerceIn(-0.04, 0.04)
                         }
@@ -1426,12 +1453,14 @@ object ThermalGeometryEngine {
             if (curScore > baseScore + 0.015) {
                 perViewP9[vIdx] = doubleArrayOf(fTh, cxTh, cyTh, cur[0], cur[1], cur[2], cur[3], cur[4], cur[5])
                 accepted[vIdx] = true
+                scores[vIdx] = curScore
             } else {
-                perViewP9[vIdx] = baseP9.copyOf()
+                perViewP9[vIdx] = seedP9.copyOf()
                 accepted[vIdx] = false
+                scores[vIdx] = baseScore
             }
         }
-        return F3OptimizationResult(perViewP9, accepted)
+        return F3OptimizationResult(perViewP9, accepted, scores)
     }
 
     // -------------------------------------------------------------------------
@@ -2496,6 +2525,7 @@ object ThermalGeometryEngine {
         panoCrop: Boolean = true,
         rgbCalib: RgbCalibration = RgbCalibration(),
         baseCalib: DepthF2Calibration = DepthF2Calibration(),
+        initialPerViewP9: Array<DoubleArray>? = null,
     ): FusedThermalMeshResult {
         val sCount = unprojViews.size
         val dist4 = baseCalib.dist4
@@ -2521,7 +2551,7 @@ object ThermalGeometryEngine {
         }
 
         val hasThermal = rawTempsAll != null && rawTempsAll.size == sCount
-        val perViewP9 = if (enableF3 && hasThermal) {
+        val f3Result = if (enableF3 && hasThermal) {
             optimizeF3PerViewRot(
                 ptsCalAll = ptsCalAll,
                 validMasks = Array(sCount) { unprojViews[it].validMask },
@@ -2535,9 +2565,13 @@ object ThermalGeometryEngine {
                 fMogeAll = fMogeAll,
                 rgbCalib = rgbCalib,
                 optimizeBaseline = true,
-            ).perViewP9
+                initialPerViewP9 = initialPerViewP9,
+            )
         } else {
-            Array(sCount) { baseCalib.params9.copyOf() }
+            null
+        }
+        val perViewP9 = f3Result?.perViewP9 ?: Array(sCount) { i ->
+            initialPerViewP9?.getOrNull(i)?.takeIf { it.size == 9 }?.copyOf() ?: baseCalib.params9.copyOf()
         }
 
         // 1. Build structured-grid fused mesh per view
@@ -2770,6 +2804,9 @@ object ThermalGeometryEngine {
             ),
             usedPerViewP9 = perViewP9,
             calibratedPtsAll = ptsCalAll,
+            perViewF3P9 = f3Result?.perViewP9,
+            perViewF3Accepted = f3Result?.accepted,
+            perViewF3Scores = f3Result?.scores,
         )
     }
 

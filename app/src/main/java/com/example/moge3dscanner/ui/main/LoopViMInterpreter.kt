@@ -8,6 +8,7 @@ import org.json.JSONObject
 import org.tensorflow.lite.Interpreter
 import org.tensorflow.lite.gpu.CompatibilityList
 import org.tensorflow.lite.gpu.GpuDelegate
+import org.tensorflow.lite.nnapi.NnApiDelegate
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -18,6 +19,14 @@ import java.nio.ByteOrder
 import java.nio.MappedByteBuffer
 import java.nio.channels.FileChannel
 import java.util.Locale
+import kotlin.math.abs
+
+enum class LoopViMShardKind {
+    ENCODER_INT8,
+    STEP_INT8,
+    RAY_HEAD_FP16,
+    DEPTH_HEAD_FP16,
+}
 
 data class LoopViMHostParams(
     val h: Int,
@@ -142,10 +151,12 @@ object LoopViMInterpreter {
 
         // Prepare NHWC float32 [1, 378, 504, 3] buffers
         onProgress("Preparing $sCount views (${w}x${h}) for LoopViM...", 0.42f)
-        val framesNhwc = Array(sCount) { s ->
-            val bmp = MogeInterpreter.cropResizeToExactSize(orientedLandscapeFrames[s], w, h)
+        val framesNhwc = Array<FloatArray?>(sCount) { s ->
+            val src = orientedLandscapeFrames[s]
+            val bmp = MogeInterpreter.cropResizeToExactSize(src, w, h)
             val px = IntArray(h * w)
             bmp.getPixels(px, 0, w, 0, 0, w, h)
+            if (bmp !== src && !bmp.isRecycled) bmp.recycle()
             val arr = FloatArray(h * w * 3)
             for (i in px.indices) {
                 val p = px[i]
@@ -156,23 +167,28 @@ object LoopViMInterpreter {
             arr
         }
 
-        var accelSummary = "CPU (XNNPACK)"
-
         // ---------------------------------------------------------------------
         // Phase 1: Shared DINOv2-B/14 Encoder Shard (one view at a time)
         // ---------------------------------------------------------------------
         val tEnc0 = System.currentTimeMillis()
-        val x0 = FloatArray(sCount * nTokens * dim)
-        val encAccel = runWithShardInterpreter(File(dir, FILE_ENCODER), preferredAccelerator) { interp, _ ->
+        var x0: FloatArray? = FloatArray(sCount * nTokens * dim)
+        val encAccel = runWithShardInterpreter(
+            modelFile = File(dir, FILE_ENCODER),
+            shardKind = LoopViMShardKind.ENCODER_INT8,
+            preferredAccelerator = preferredAccelerator,
+            context = context,
+            validateResult = { isFloatArrayValid(x0!!) },
+        ) { interp, _ ->
             val imgBuf = ByteBuffer.allocateDirect(h * w * 3 * 4).order(ByteOrder.nativeOrder())
             val outBuf = ByteBuffer.allocateDirect(nPatches * dim * 4).order(ByteOrder.nativeOrder())
             val patchTokens = FloatArray(nPatches * dim)
             val useSig = hasSignature(interp, "serving_default", listOf("image"), listOf("patch_tokens"))
+            val x0Target = x0!!
 
             for (s in 0 until sCount) {
                 onProgress("LoopViM Encoder: view ${s + 1}/$sCount...", 0.44f + 0.14f * ((s + 1f) / sCount))
                 imgBuf.rewind()
-                imgBuf.asFloatBuffer().put(framesNhwc[s])
+                imgBuf.asFloatBuffer().put(framesNhwc[s]!!)
                 imgBuf.rewind()
                 outBuf.rewind()
 
@@ -186,14 +202,14 @@ object LoopViMInterpreter {
 
                 val baseOff = s * nTokens * dim
                 val camTok = if (s == 0) hostParams.cameraTokenRef else hostParams.cameraTokenOther
-                camTok.copyInto(x0, baseOff)
+                camTok.copyInto(x0Target, baseOff)
                 for (r in 0 until hostParams.registerTokens.size.coerceAtMost(4)) {
-                    hostParams.registerTokens[r].copyInto(x0, baseOff + (1 + r) * dim)
+                    hostParams.registerTokens[r].copyInto(x0Target, baseOff + (1 + r) * dim)
                 }
-                patchTokens.copyInto(x0, baseOff + 5 * dim)
+                patchTokens.copyInto(x0Target, baseOff + 5 * dim)
             }
         }
-        accelSummary = encAccel
+        framesNhwc.fill(null)
         val encodeMs = System.currentTimeMillis() - tEnc0
 
         // ---------------------------------------------------------------------
@@ -201,7 +217,13 @@ object LoopViMInterpreter {
         // ---------------------------------------------------------------------
         val tStep0 = System.currentTimeMillis()
         val zFinal = FloatArray(sCount * nTokens * dim)
-        val stepAccel = runWithShardInterpreter(File(dir, stepFile), preferredAccelerator) { interp, _ ->
+        val stepAccel = runWithShardInterpreter(
+            modelFile = File(dir, stepFile),
+            shardKind = LoopViMShardKind.STEP_INT8,
+            preferredAccelerator = preferredAccelerator,
+            context = context,
+            validateResult = { isFloatArrayValid(zFinal) },
+        ) { interp, _ ->
             val tokBytes = sCount * nTokens * dim * 4
             val memBytes = memLen * dim * 4
 
@@ -213,7 +235,7 @@ object LoopViMInterpreter {
             val useInitBuf = ByteBuffer.allocateDirect(4).order(ByteOrder.nativeOrder())
 
             tokIn.rewind()
-            tokIn.asFloatBuffer().put(x0)
+            tokIn.asFloatBuffer().put(x0!!)
             memIn.rewind()
             val zerosMem = FloatArray(memLen * dim)
             memIn.asFloatBuffer().put(zerosMem)
@@ -284,15 +306,27 @@ object LoopViMInterpreter {
             tokIn.rewind()
             tokIn.asFloatBuffer().get(zFinal)
         }
-        accelSummary = "$encAccel / $stepAccel"
+        x0 = null
         val stepMs = System.currentTimeMillis() - tStep0
 
         // ---------------------------------------------------------------------
         // Phase 3: Ray & Pose Head Shard -> pose_enc [S, 9]
         // ---------------------------------------------------------------------
         val tDec0 = System.currentTimeMillis()
+        val tRay0 = tDec0
         val poses = Array(sCount) { FloatArray(9) }
-        runWithShardInterpreter(File(dir, FILE_RAY_HEAD), preferredAccelerator) { interp, _ ->
+        val rayAccel = runWithShardInterpreter(
+            modelFile = File(dir, FILE_RAY_HEAD),
+            shardKind = LoopViMShardKind.RAY_HEAD_FP16,
+            preferredAccelerator = preferredAccelerator,
+            context = context,
+            validateResult = {
+                poses.all { p ->
+                    p.all { it.isFinite() } &&
+                        (p[3] * p[3] + p[4] * p[4] + p[5] * p[5] + p[6] * p[6]) > 1e-6f
+                }
+            },
+        ) { interp, _ ->
             val zBuf = ByteBuffer.allocateDirect(nTokens * dim * 4).order(ByteOrder.nativeOrder())
             val raysBuf = ByteBuffer.allocateDirect(h * w * 6 * 4).order(ByteOrder.nativeOrder())
             val poseBuf = ByteBuffer.allocateDirect(9 * 4).order(ByteOrder.nativeOrder())
@@ -332,13 +366,22 @@ object LoopViMInterpreter {
                 poseBuf.asFloatBuffer().get(poses[s])
             }
         }
+        val rayMs = System.currentTimeMillis() - tRay0
 
         // ---------------------------------------------------------------------
         // Phase 4: ConvStack Depth Head Shard -> depth [S, 378, 504], depth_conf
         // ---------------------------------------------------------------------
+        val tDepth0 = System.currentTimeMillis()
         val nPix = h * w
-        val poseViews = ArrayList<ThermalGeometryEngine.LoopViMPoseView>(sCount)
-        runWithShardInterpreter(File(dir, FILE_DEPTH_HEAD), preferredAccelerator) { interp, _ ->
+        val depths = Array(sCount) { FloatArray(0) }
+        val confs = Array(sCount) { FloatArray(0) }
+        val depthAccel = runWithShardInterpreter(
+            modelFile = File(dir, FILE_DEPTH_HEAD),
+            shardKind = LoopViMShardKind.DEPTH_HEAD_FP16,
+            preferredAccelerator = preferredAccelerator,
+            context = context,
+            validateResult = { isDepthHeadOutputsValid(depths, confs, sCount, nPix) },
+        ) { interp, _ ->
             val zBuf = ByteBuffer.allocateDirect(nTokens * dim * 4).order(ByteOrder.nativeOrder())
             val depthBuf = ByteBuffer.allocateDirect(nPix * 4).order(ByteOrder.nativeOrder())
             val confBuf = ByteBuffer.allocateDirect(nPix * 4).order(ByteOrder.nativeOrder())
@@ -377,19 +420,41 @@ object LoopViMInterpreter {
                 depthBuf.asFloatBuffer().get(depthArr)
                 confBuf.rewind()
                 confBuf.asFloatBuffer().get(confArr)
-
-                val worldPtsGl = ThermalGeometryEngine.unprojectLoopViMViewGltf(depthArr, poses[s], h, w)
-                poseViews.add(
-                    ThermalGeometryEngine.LoopViMPoseView(
-                        depth = depthArr,
-                        conf = confArr,
-                        poseEnc = poses[s],
-                        worldPtsGl = worldPtsGl,
-                    )
-                )
+                depths[s] = depthArr
+                confs[s] = confArr
             }
         }
+
+        val poseViews = ArrayList<ThermalGeometryEngine.LoopViMPoseView>(sCount)
+        for (s in 0 until sCount) {
+            val worldPtsGl = ThermalGeometryEngine.unprojectLoopViMViewGltf(depths[s], poses[s], h, w)
+            poseViews.add(
+                ThermalGeometryEngine.LoopViMPoseView(
+                    depth = depths[s],
+                    conf = confs[s],
+                    poseEnc = poses[s],
+                    worldPtsGl = worldPtsGl,
+                )
+            )
+        }
+        val depthMs = System.currentTimeMillis() - tDepth0
         val decodeMs = System.currentTimeMillis() - tDec0
+
+        Log.i(
+            TAG,
+            "LoopViM shard timings (S=$sCount, R=$numSteps): encode=${encodeMs}ms [$encAccel], " +
+                "step=${stepMs}ms [$stepAccel], ray=${rayMs}ms [$rayAccel], depth=${depthMs}ms [$depthAccel]"
+        )
+
+        val accelSummary = if (
+            encAccel == stepAccel &&
+            stepAccel == rayAccel &&
+            rayAccel == depthAccel
+        ) {
+            encAccel
+        } else {
+            "${shortAccelTag(encAccel)}/${shortAccelTag(stepAccel)}/${shortAccelTag(rayAccel)}/${shortAccelTag(depthAccel)}"
+        }
 
         onProgress("LoopViM pose extraction complete.", 0.99f)
         return LoopViMInferenceResult(
@@ -401,13 +466,84 @@ object LoopViMInterpreter {
         )
     }
 
+    private fun shortAccelTag(accel: String): String = when {
+        accel.startsWith("CPU") -> "CPU"
+        accel.startsWith("GPU") -> "GPU"
+        accel.startsWith("NPU") -> "NPU"
+        else -> accel
+    }
+
+    private fun isFloatArrayValid(arr: FloatArray): Boolean {
+        if (arr.isEmpty()) return false
+        val step = (arr.size / 1024).coerceAtLeast(1)
+        var nonZero = false
+        var i = 0
+        while (i < arr.size) {
+            val v = arr[i]
+            if (!v.isFinite()) return false
+            if (abs(v) > 1e-6f) nonZero = true
+            i += step
+        }
+        return nonZero
+    }
+
+    private fun isDepthHeadOutputsValid(
+        depths: Array<FloatArray>,
+        confs: Array<FloatArray>,
+        sCount: Int,
+        nPix: Int,
+    ): Boolean {
+        if (depths.size != sCount || confs.size != sCount) return false
+        for (s in 0 until sCount) {
+            val depthArr = depths[s]
+            val confArr = confs[s]
+            if (depthArr.size != nPix || confArr.size != nPix) return false
+
+            var finiteDepths = 0
+            var finiteConfs = 0
+            val sampleStep = 4
+            val sampleCap = (nPix + sampleStep - 1) / sampleStep
+            val sampled = FloatArray(sampleCap)
+            var sampledCount = 0
+
+            for (i in 0 until nPix) {
+                val d = depthArr[i]
+                if (d.isFinite()) {
+                    finiteDepths++
+                    if (i % sampleStep == 0 && d > 0f) {
+                        sampled[sampledCount++] = d
+                    }
+                }
+                if (confArr[i].isFinite()) {
+                    finiteConfs++
+                }
+            }
+            if (finiteDepths * 100 < nPix * 95) return false
+            if (finiteConfs * 100 < nPix * 90) return false
+            if (sampledCount < 16) return false
+
+            sampled.sort(0, sampledCount)
+            val medianDepth = sampled[sampledCount / 2]
+            if (!medianDepth.isFinite() || medianDepth !in 0.05f..50.0f) return false
+        }
+        return true
+    }
+
     private fun runWithShardInterpreter(
         modelFile: File,
+        shardKind: LoopViMShardKind,
         preferredAccelerator: InferenceAccelerator = InferenceAccelerator.CPU_XNNPACK,
+        context: Context,
+        validateResult: (() -> Boolean)? = null,
         block: (Interpreter, String) -> Unit,
     ): String {
         val buf = mapFileReadOnly(modelFile)
-        if (preferredAccelerator == InferenceAccelerator.GPU_OPENCL) {
+        val tryGpu = preferredAccelerator == InferenceAccelerator.GPU_OPENCL ||
+            (preferredAccelerator == InferenceAccelerator.HYBRID_AUTO &&
+                (shardKind == LoopViMShardKind.RAY_HEAD_FP16 || shardKind == LoopViMShardKind.DEPTH_HEAD_FP16))
+        val tryNnapi = preferredAccelerator == InferenceAccelerator.NNAPI_NPU
+
+        if (tryGpu) {
             var gpuSupported = false
             var bestOpts: GpuDelegate.Options? = null
             try {
@@ -426,6 +562,9 @@ object LoopViMInterpreter {
                     buf.rewind()
                     interp = Interpreter(buf, opts)
                     block(interp, "GPU")
+                    if (validateResult != null && !validateResult.invoke()) {
+                        throw IllegalStateException("GPU output validation failed on ${modelFile.name}")
+                    }
                     return "GPU"
                 } catch (t: Throwable) {
                     Log.w(TAG, "GPU execution failed on ${modelFile.name}; falling back to CPU (${t.message})")
@@ -433,6 +572,38 @@ object LoopViMInterpreter {
                     try { interp?.close() } catch (_: Throwable) {}
                     try { delegate?.close() } catch (_: Throwable) {}
                 }
+            }
+        } else if (tryNnapi) {
+            var delegate: NnApiDelegate? = null
+            var interp: Interpreter? = null
+            try {
+                val nnapiOpts = NnApiDelegate.Options().apply {
+                    setExecutionPreference(NnApiDelegate.Options.EXECUTION_PREFERENCE_SUSTAINED_SPEED)
+                    setUseNnapiCpu(false)
+                    setAllowFp16(true)
+                    setCacheDir(context.codeCacheDir.absolutePath)
+                    setModelToken(modelFile.name)
+                }
+                delegate = NnApiDelegate(nnapiOpts)
+                val opts = Interpreter.Options().apply { addDelegate(delegate) }
+                buf.rewind()
+                interp = Interpreter(buf, opts)
+                if (delegate.hasErrors()) {
+                    throw IllegalStateException("NNAPI init error errno=${delegate.getNnapiErrno()}")
+                }
+                block(interp, "NPU (NNAPI)")
+                if (delegate.hasErrors()) {
+                    throw IllegalStateException("NNAPI runtime error errno=${delegate.getNnapiErrno()}")
+                }
+                if (validateResult != null && !validateResult.invoke()) {
+                    throw IllegalStateException("NNAPI output validation failed on ${modelFile.name}")
+                }
+                return "NPU (NNAPI)"
+            } catch (t: Throwable) {
+                Log.w(TAG, "NNAPI execution failed on ${modelFile.name}; falling back to CPU (${t.message})")
+            } finally {
+                try { interp?.close() } catch (_: Throwable) {}
+                try { delegate?.close() } catch (_: Throwable) {}
             }
         }
 

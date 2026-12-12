@@ -182,11 +182,16 @@ fun ScannerTopControlPanel(
             verticalArrangement = Arrangement.spacedBy(4.dp),
             itemVerticalAlignment = Alignment.CenterVertically,
         ) {
-            val isGpuPreferred = preferredAccelerator == InferenceAccelerator.GPU_OPENCL
+            val (accelLabel, accelAccent) = when (preferredAccelerator) {
+                InferenceAccelerator.CPU_XNNPACK -> "⚡ CPU" to AccentOrange
+                InferenceAccelerator.HYBRID_AUTO -> "⚙ Hybrid" to AccentCyan
+                InferenceAccelerator.NNAPI_NPU -> "🧠 NPU" to AccentPurple
+                InferenceAccelerator.GPU_OPENCL -> "🎮 GPU" to AccentBlue
+            }
             ScannerPillButton(
-                label = if (isGpuPreferred) "🎮 GPU" else "⚡ CPU",
+                label = accelLabel,
                 active = true,
-                accentColor = if (isGpuPreferred) AccentBlue else AccentOrange,
+                accentColor = accelAccent,
                 onClick = onToggleAccelerator,
             )
 

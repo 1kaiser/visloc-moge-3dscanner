@@ -144,7 +144,11 @@ data class RadiometricAlignmentSettings(
 
 enum class InferenceAccelerator(val prefValue: String, val shortLabel: String) {
     CPU_XNNPACK("cpu", "CPU"),
+    HYBRID_AUTO("hybrid", "Hybrid"),
+    NNAPI_NPU("nnapi", "NPU"),
     GPU_OPENCL("gpu", "GPU");
+
+    fun next(): InferenceAccelerator = entries[(ordinal + 1) % entries.size]
 
     companion object {
         fun fromPrefValue(value: String?): InferenceAccelerator =

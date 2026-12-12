@@ -13,6 +13,7 @@ import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.OutputStream
 import java.util.Locale
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ExecutorService
@@ -492,6 +493,25 @@ class DatasetRecorder(private val context: Context) {
             val centerStr = if (centerC.isFinite()) String.format(Locale.US, "%.2f", centerC) else ""
             val maxStr = if (maxC.isFinite()) String.format(Locale.US, "%.2f", maxC) else ""
             return "$frameIdx,$rgbTimestampMs,$thTs,$skew,$rgbFile,$rawCol,$minStr,$centerStr,$maxStr"
+        }
+
+        fun writeStoredZipToStream(rawOut: OutputStream, datasetDir: File): Int {
+            if (!datasetDir.exists() || !datasetDir.isDirectory) return 0
+            val files = datasetDir.walkTopDown()
+                .filter { it.isFile }
+                .sortedBy { it.relativeTo(datasetDir).invariantSeparatorsPath }
+                .toList()
+            if (files.isEmpty()) return 0
+            val buf = ByteArray(IO_BUFFER_BYTES)
+            writeStoredZipStream(rawOut, datasetDir, files, buf)
+            return files.size
+        }
+
+        fun writeStoredZipToFile(datasetDir: File, destZipFile: File): Int {
+            destZipFile.parentFile?.mkdirs()
+            FileOutputStream(destZipFile).use { fos ->
+                return writeStoredZipToStream(fos, datasetDir)
+            }
         }
 
         fun exportDatasetZipToDownloads(context: Context, datasetDir: File): String? {

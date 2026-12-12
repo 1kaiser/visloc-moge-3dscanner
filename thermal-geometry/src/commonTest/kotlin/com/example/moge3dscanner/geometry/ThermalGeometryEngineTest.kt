@@ -3,6 +3,7 @@ package com.example.moge3dscanner.geometry
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
@@ -11,6 +12,8 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class ThermalGeometryEngineTest {
@@ -558,5 +561,555 @@ class ThermalGeometryEngineTest {
             }
         }
         assertEquals(0, bg2dHotGhost, "Expected zero false >35 C Ironbow ghosting in fused2DRgbU8 left of foreground")
+    }
+
+    @Test
+    fun thermalAlignmentTxt_roundTripPendingAndStage2F3() {
+        val baseCalib = ThermalGeometryEngine.DepthF2Calibration()
+        val pendingStage1 = ThermalAlignmentTxt.Stage1Alignment2D(
+            rx = -0.0021,
+            ry = -0.0185,
+            rz = -0.0142,
+            duPx = 2.25,
+            dvPx = -1.50,
+            edgeScore2d = 0.614,
+            coveragePct = 56.58,
+            tMinC = 21.3,
+            tP02C = 22.0,
+            tP98C = 39.2,
+            tMaxC = 41.8,
+            accepted = true,
+        )
+        val recPending = ThermalAlignmentTxt.FrameAlignmentRecord(
+            frameStem = "00000003",
+            rgbFileName = "00000003.jpg",
+            rawFileName = "00000003_thermal.raw",
+            matFileName = "00000003.mat",
+            syncSkewMs = 14L,
+            imuDeltaDeg = 4.25,
+            rgbSharpness = 148.75,
+            thermalInvert180 = true,
+            keyframeScore = 0.812,
+            stage1 = pendingStage1,
+            stage2F3 = null,
+        )
+
+        val txtPending = ThermalAlignmentTxt.serializeFrameAlignmentTxt(recPending, baseCalib = baseCalib)
+        assertTrue(txtPending.startsWith("# visloc-moge-thermal-align v1"))
+        assertTrue(txtPending.contains("stage2_3d_f3=pending"))
+        val parsedPending = ThermalAlignmentTxt.parseFrameAlignmentTxt(txtPending)
+        assertNotNull(parsedPending)
+        assertEquals(recPending.frameStem, parsedPending.frameStem)
+        assertEquals(recPending.rgbFileName, parsedPending.rgbFileName)
+        assertEquals(recPending.rawFileName, parsedPending.rawFileName)
+        assertEquals(recPending.matFileName, parsedPending.matFileName)
+        assertEquals(recPending.syncSkewMs, parsedPending.syncSkewMs)
+        assertEquals(recPending.imuDeltaDeg, parsedPending.imuDeltaDeg, 1e-5)
+        assertEquals(recPending.rgbSharpness, parsedPending.rgbSharpness, 1e-5)
+        assertEquals(recPending.thermalInvert180, parsedPending.thermalInvert180)
+        assertEquals(recPending.keyframeScore, parsedPending.keyframeScore, 1e-5)
+        assertEquals(pendingStage1.duPx, parsedPending.stage1.duPx, 1e-5)
+        assertEquals(pendingStage1.dvPx, parsedPending.stage1.dvPx, 1e-5)
+        assertEquals(pendingStage1.ry, parsedPending.stage1.ry, 1e-5)
+        assertEquals(pendingStage1.accepted, parsedPending.stage1.accepted)
+        assertNull(parsedPending.stage2F3)
+
+        // Stage-1 warm-start populates cx/cy offsets and rotation when Stage-2 F3 is pending
+        val warmFromStage1 = ThermalAlignmentTxt.buildWarmStartParams9(baseCalib, parsedPending)
+        assertEquals(baseCalib.params9[1] + 2.25, warmFromStage1[1], 1e-5)
+        assertEquals(baseCalib.params9[2] - 1.50, warmFromStage1[2], 1e-5)
+        assertEquals(pendingStage1.rx, warmFromStage1[3], 1e-5)
+        assertEquals(pendingStage1.ry, warmFromStage1[4], 1e-5)
+        assertEquals(pendingStage1.rz, warmFromStage1[5], 1e-5)
+
+        // Stage-2 F3 populated round-trip + nullable files/skew
+        val f3Params = doubleArrayOf(
+            baseCalib.params9[0],
+            baseCalib.params9[1] + 2.25,
+            baseCalib.params9[2] - 1.50,
+            -0.003, -0.021, -0.012,
+            -0.18, 0.008, 0.0,
+        )
+        val recF3 = recPending.copy(
+            rawFileName = null,
+            matFileName = null,
+            syncSkewMs = null,
+            stage2F3 = ThermalAlignmentTxt.Stage2Alignment3DF3(
+                params9 = f3Params,
+                f3Score = 0.742,
+                accepted = true,
+                coveragePct = 58.32,
+            ),
+        )
+        val txtF3 = ThermalAlignmentTxt.serializeFrameAlignmentTxt(recF3, baseCalib = baseCalib)
+        assertFalse(txtF3.contains("stage2_3d_f3=pending"))
+        val parsedF3 = ThermalAlignmentTxt.parseFrameAlignmentTxt(txtF3)
+        assertNotNull(parsedF3)
+        assertNull(parsedF3.rawFileName)
+        assertNull(parsedF3.matFileName)
+        assertNull(parsedF3.syncSkewMs)
+        val s2 = parsedF3.stage2F3
+        assertNotNull(s2)
+        assertEquals(0.742, s2.f3Score, 1e-5)
+        assertEquals(58.32, s2.coveragePct, 1e-5)
+        assertTrue(s2.accepted)
+        for (i in 0 until 9) {
+            assertEquals(f3Params[i], s2.params9[i], 1e-5)
+        }
+        val warmFromF3 = ThermalAlignmentTxt.buildWarmStartParams9(baseCalib, parsedF3)
+        assertEquals(-0.18, warmFromF3[6], 1e-5)
+
+        // Summary TSV serialization & parsing
+        val summaryTxt = ThermalAlignmentTxt.serializeAlignmentSummaryTxt(
+            listOf(recPending, recF3.copy(frameStem = "00000004", keyframeScore = 0.92)),
+            intArrayOf(1),
+        )
+        val rows = ThermalAlignmentTxt.parseAlignmentSummaryTxt(summaryTxt)
+        assertEquals(2, rows.size)
+        assertEquals(1, rows[0].rank)
+        assertEquals("00000004", rows[0].frameStem)
+        assertTrue(rows[0].isRecommendedKf)
+        assertEquals(0.742, rows[0].f3Score!!, 1e-5)
+        assertFalse(rows[1].isRecommendedKf)
+        assertNull(rows[1].f3Score)
+
+        assertNull(ThermalAlignmentTxt.parseFrameAlignmentTxt("invalid content"))
+    }
+
+    @Test
+    fun computeRgbSharpness_and_computeImuRotationDeltaDeg_behaveAccurately() {
+        val w = 64
+        val h = 64
+        val flatRgb = ByteArray(w * h * 3) { 120.toByte() }
+        val smoothRgb = ByteArray(w * h * 3)
+        val sharpRgb = ByteArray(w * h * 3)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val i = y * w + x
+                val smoothVal = (60 + (x * 120) / (w - 1)).toByte()
+                smoothRgb[3 * i] = smoothVal; smoothRgb[3 * i + 1] = smoothVal; smoothRgb[3 * i + 2] = smoothVal
+                val checkVal = if (((x / 4) + (y / 4)) % 2 == 0) 240.toByte() else 20.toByte()
+                sharpRgb[3 * i] = checkVal; sharpRgb[3 * i + 1] = checkVal; sharpRgb[3 * i + 2] = checkVal
+            }
+        }
+        val flatScore = ThermalAlignmentTxt.computeRgbSharpness(flatRgb, h, w, stride = 1)
+        val smoothScore = ThermalAlignmentTxt.computeRgbSharpness(smoothRgb, h, w, stride = 1)
+        val sharpScore = ThermalAlignmentTxt.computeRgbSharpness(sharpRgb, h, w, stride = 1)
+        assertEquals(0.0, flatScore, 1e-9)
+        assertTrue(smoothScore < 5.0, "Smooth gradient should have low Laplacian variance, got $smoothScore")
+        assertTrue(sharpScore > 1000.0, "High-contrast checkerboard should have high sharpness, got $sharpScore")
+
+        val eye = floatArrayOf(1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f)
+        assertEquals(0.0, ThermalAlignmentTxt.computeImuRotationDeltaDeg(eye, eye), 1e-4)
+        assertEquals(0.0, ThermalAlignmentTxt.computeImuRotationDeltaDeg(null, eye), 1e-6)
+
+        val rot25 = ThermalGeometryEngine.eulerRotMat(0.0, 25.0 * PI / 180.0, 0.0)
+        val rot25Flat = floatArrayOf(
+            rot25[0][0].toFloat(), rot25[0][1].toFloat(), rot25[0][2].toFloat(),
+            rot25[1][0].toFloat(), rot25[1][1].toFloat(), rot25[1][2].toFloat(),
+            rot25[2][0].toFloat(), rot25[2][1].toFloat(), rot25[2][2].toFloat(),
+        )
+        assertEquals(25.0, ThermalAlignmentTxt.computeImuRotationDeltaDeg(eye, rot25Flat), 1e-2)
+    }
+
+    @Test
+    fun estimateStage1Alignment2D_recoversSyntheticShift() {
+        val h = ThermalGeometryEngine.MOGE_OUT_H
+        val w = ThermalGeometryEngine.MOGE_OUT_W
+        val calib = ThermalGeometryEngine.RgbCalibration()
+        val f2 = ThermalGeometryEngine.DepthF2Calibration()
+
+        val rgbU8 = ByteArray(h * w * 3)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val i = y * w + x
+                val hotBlock = (x in 210..350 && y in 150..290) || (x in 310..430 && y in 210..330)
+                val v = if (hotBlock) 240.toByte() else 35.toByte()
+                rgbU8[3 * i] = v; rgbU8[3 * i + 1] = v; rgbU8[3 * i + 2] = v
+            }
+        }
+
+        // Shift ground-truth thermal alignment by dRx = -0.030 rad (~-1.72 deg), dRy = +0.042 rad (~+2.41 deg)
+        val trueRx = f2.params9[3] - 0.030
+        val trueRy = f2.params9[4] + 0.042
+        val trueRz = f2.params9[5]
+        val rTrue = ThermalGeometryEngine.eulerRotMat(trueRx, trueRy, trueRz)
+
+        val rawTempC = FloatArray(ThermalGeometryEngine.RAW_PIXELS) { 23.0f }
+        val subSteps = 320
+        for (iy in 0..subSteps) {
+            val y = 140.0 + 200.0 * (iy.toDouble() / subSteps)
+            val ry0 = (y - calib.cy) / calib.fx
+            for (ix in 0..subSteps) {
+                val x = 200.0 + 240.0 * (ix.toDouble() / subSteps)
+                val inHot = (x in 210.0..350.0 && y in 150.0..290.0) || (x in 310.0..430.0 && y in 210.0..330.0)
+                if (!inHot) continue
+                val rx0 = (x - calib.cx) / calib.fx
+                val sc = 1.0 / (1.0 + calib.k1 * (rx0 * rx0 + ry0 * ry0))
+                val px = rx0 * sc
+                val py = ry0 * sc
+                val ptz = rTrue[2][0] * px + rTrue[2][1] * py + rTrue[2][2]
+                if (ptz <= 0.08) continue
+                val ptx = rTrue[0][0] * px + rTrue[0][1] * py + rTrue[0][2]
+                val pty = rTrue[1][0] * px + rTrue[1][1] * py + rTrue[1][2]
+                val proj = ThermalGeometryEngine.projectThermalBrownConrady(
+                    ptx / ptz, pty / ptz, f2.params9[0], f2.params9[1], f2.params9[2], f2.dist4,
+                )
+                if (proj.inR && proj.u in 0.0..(ThermalGeometryEngine.RAW_W - 1.0) &&
+                    proj.v in 0.0..(ThermalGeometryEngine.RAW_H - 1.0)
+                ) {
+                    val ui = proj.u.roundToInt().coerceIn(0, ThermalGeometryEngine.RAW_W - 1)
+                    val vi = proj.v.roundToInt().coerceIn(0, ThermalGeometryEngine.RAW_H - 1)
+                    rawTempC[vi * ThermalGeometryEngine.RAW_W + ui] = 39.0f
+                }
+            }
+        }
+
+        val st1 = ThermalAlignmentTxt.estimateStage1Alignment2D(
+            rgbU8 = rgbU8,
+            rawTempC = rawTempC,
+            h = h,
+            w = w,
+            rgbCalib = calib,
+            baseCalib = f2,
+            invert180 = false,
+            stride = 4,
+        )
+        assertTrue(st1.accepted, "Expected Stage-1 2D edge alignment to accept synthetic shift")
+        assertTrue(st1.edgeScore2d > 0.55, "Expected strong Stage-1 cosine similarity, got ${st1.edgeScore2d}")
+        assertTrue(st1.coveragePct in 40.0..85.0, "Expected realistic coveragePct, got ${st1.coveragePct}")
+
+        // Verify center ray projection using recovered (rx, ry, rz, duPx, dvPx) matches ground truth within < 1.5 px
+        val baseProj = ThermalGeometryEngine.projectThermalBrownConrady(
+            ThermalGeometryEngine.eulerRotMat(f2.params9[3], f2.params9[4], f2.params9[5]).let { it[0][2] / it[2][2] },
+            ThermalGeometryEngine.eulerRotMat(f2.params9[3], f2.params9[4], f2.params9[5]).let { it[1][2] / it[2][2] },
+            f2.params9[0], f2.params9[1], f2.params9[2], f2.dist4,
+        )
+        val trueProj = ThermalGeometryEngine.projectThermalBrownConrady(
+            rTrue[0][2] / rTrue[2][2], rTrue[1][2] / rTrue[2][2],
+            f2.params9[0], f2.params9[1], f2.params9[2], f2.dist4,
+        )
+        val rEst = ThermalGeometryEngine.eulerRotMat(st1.rx, st1.ry, st1.rz)
+        val estProj = ThermalGeometryEngine.projectThermalBrownConrady(
+            rEst[0][2] / rEst[2][2], rEst[1][2] / rEst[2][2],
+            f2.params9[0], f2.params9[1] + st1.duPx, f2.params9[2] + st1.dvPx, f2.dist4,
+        )
+        val baseErrPx = hypot(baseProj.u - trueProj.u, baseProj.v - trueProj.v)
+        val estErrPx = hypot(estProj.u - trueProj.u, estProj.v - trueProj.v)
+        assertTrue(baseErrPx > 10.0, "Baseline shift should exceed 10 px, was $baseErrPx")
+        assertTrue(estErrPx < 1.5, "Recovered Stage-1 alignment should reduce center projection error < 1.5 px, got $estErrPx")
+    }
+
+    @Test
+    fun selectSmartKeyframeIndices_rejectsBlurredAndHighSkewFrames() {
+        val st1 = ThermalAlignmentTxt.Stage1Alignment2D(0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 56.0, 20.0, 21.0, 35.0, 38.0, false)
+        val records = (0 until 12).map { idx ->
+            val sharp = if (idx == 1) 1.0 else 120.0
+            val skew = if (idx == 5) 300L else 12L
+            val edge = if (idx == 1 || idx == 5) 0.1 else 0.65
+            val kfScore = ThermalAlignmentTxt.computeKeyframeScore(sharp, 120.0, edge, skew, hasRaw = true)
+            ThermalAlignmentTxt.FrameAlignmentRecord(
+                frameStem = "f_$idx",
+                rgbFileName = "f_$idx.jpg",
+                rawFileName = "f_${idx}_thermal.raw",
+                matFileName = "f_$idx.mat",
+                syncSkewMs = skew,
+                imuDeltaDeg = 5.0,
+                rgbSharpness = sharp,
+                thermalInvert180 = false,
+                keyframeScore = kfScore,
+                stage1 = st1,
+            )
+        }
+        val selected = ThermalAlignmentTxt.selectSmartKeyframeIndices(records, targetViews = 4, minImuStepDeg = 3.0)
+        assertEquals(4, selected.size)
+        for (k in 0 until selected.size - 1) {
+            assertTrue(selected[k] < selected[k + 1], "Selected indices must be strictly ascending")
+        }
+        assertFalse(selected.contains(1), "Motion-blurred frame 1 must be rejected")
+        assertFalse(selected.contains(5), "High-skew frame 5 must be rejected")
+        assertTrue(selected.first() <= 2 && selected.last() >= 9, "Keyframes must span sweep evenly")
+    }
+
+    @Test
+    fun buildSlidingWindowChunks_producesOverlappingWindows() {
+        val kf10 = intArrayOf(0, 2, 4, 6, 8, 10, 12, 14, 16, 18)
+        val chunks10 = ThermalAlignmentTxt.buildSlidingWindowChunks(kf10, windowSize = 4, overlap = 2)
+        assertEquals(4, chunks10.size)
+        assertContentEquals(intArrayOf(0, 2, 4, 6), chunks10[0])
+        assertContentEquals(intArrayOf(4, 6, 8, 10), chunks10[1])
+        assertContentEquals(intArrayOf(8, 10, 12, 14), chunks10[2])
+        assertContentEquals(intArrayOf(12, 14, 16, 18), chunks10[3])
+
+        val kf7 = intArrayOf(0, 1, 2, 3, 4, 5, 6)
+        val chunks7 = ThermalAlignmentTxt.buildSlidingWindowChunks(kf7, windowSize = 4, overlap = 2)
+        assertEquals(3, chunks7.size)
+        assertContentEquals(intArrayOf(0, 1, 2, 3), chunks7[0])
+        assertContentEquals(intArrayOf(2, 3, 4, 5), chunks7[1])
+        assertContentEquals(intArrayOf(3, 4, 5, 6), chunks7[2])
+
+        val kf3 = intArrayOf(1, 3, 5)
+        val chunks3 = ThermalAlignmentTxt.buildSlidingWindowChunks(kf3, windowSize = 4, overlap = 2)
+        assertEquals(1, chunks3.size)
+        assertContentEquals(intArrayOf(1, 3, 5), chunks3[0])
+    }
+
+    @Test
+    fun stitchSlidingWindowPoses_recoversKnownSim3Below1e3Error() {
+        val keyframeIndices = intArrayOf(0, 1, 2, 3, 4, 5, 6, 7)
+        val chunks = ThermalAlignmentTxt.buildSlidingWindowChunks(keyframeIndices, windowSize = 4, overlap = 2)
+        assertEquals(3, chunks.size)
+
+        val nPts = 24 * 18
+        fun makeGlobalView(kfIdx: Int): ThermalGeometryEngine.LoopViMPoseView {
+            val pts = FloatArray(nPts * 3)
+            val conf = FloatArray(nPts) { p -> if (p % 13 == 0) 0.05f else 5.0f }
+            val depth = FloatArray(nPts)
+            for (p in 0 until nPts) {
+                val gx = ((p % 24) - 11.5) * 0.25 + kfIdx * 0.15
+                val gy = ((p / 24) - 8.5) * 0.25
+                val gz = -2.2 - 0.35 * sin(p * 0.3 + kfIdx)
+                pts[3 * p] = gx.toFloat()
+                pts[3 * p + 1] = gy.toFloat()
+                pts[3 * p + 2] = gz.toFloat()
+                depth[p] = abs(gz).toFloat()
+            }
+            return ThermalGeometryEngine.LoopViMPoseView(depth, conf, FloatArray(9), pts)
+        }
+
+        val globalViews = List(8) { makeGlobalView(it) }
+
+        // Transform global -> local so local * sim(scale, R, t) == global
+        fun invertSim3ToLocal(
+            globalView: ThermalGeometryEngine.LoopViMPoseView,
+            scale: Double,
+            r: Array<DoubleArray>,
+            t: DoubleArray,
+            corruptLowConf: Boolean,
+        ): ThermalGeometryEngine.LoopViMPoseView {
+            val rt = ThermalGeometryEngine.transpose3(r)
+            val localPts = FloatArray(globalView.worldPtsGl.size)
+            for (p in 0 until nPts) {
+                val dx = globalView.worldPtsGl[3 * p] - t[0]
+                val dy = globalView.worldPtsGl[3 * p + 1] - t[1]
+                val dz = globalView.worldPtsGl[3 * p + 2] - t[2]
+                var lx = (rt[0][0] * dx + rt[0][1] * dy + rt[0][2] * dz) / scale
+                var ly = (rt[1][0] * dx + rt[1][1] * dy + rt[1][2] * dz) / scale
+                var lz = (rt[2][0] * dx + rt[2][1] * dy + rt[2][2] * dz) / scale
+                if (corruptLowConf && globalView.conf[p] < 0.2f) {
+                    lx += 8.0; ly -= 6.0; lz += 5.0
+                }
+                localPts[3 * p] = lx.toFloat()
+                localPts[3 * p + 1] = ly.toFloat()
+                localPts[3 * p + 2] = lz.toFloat()
+            }
+            val localDepth = FloatArray(nPts) { p -> (globalView.depth[p] / scale).toFloat() }
+            return ThermalGeometryEngine.LoopViMPoseView(localDepth, globalView.conf.copyOf(), FloatArray(9), localPts)
+        }
+
+        val scale1 = 1.35
+        val r1 = ThermalGeometryEngine.eulerRotMat(0.18, -0.32, 0.12)
+        val t1 = doubleArrayOf(0.85, -0.45, 1.15)
+
+        val scale2 = 0.72
+        val r2 = ThermalGeometryEngine.eulerRotMat(-0.15, 0.25, -0.10)
+        val t2 = doubleArrayOf(-0.60, 0.35, 0.90)
+
+        val win0 = chunks[0].map { globalViews[it] }
+        val win1 = chunks[1].map { invertSim3ToLocal(globalViews[it], scale1, r1, t1, corruptLowConf = true) }
+        val win2 = chunks[2].map { invertSim3ToLocal(globalViews[it], scale2, r2, t2, corruptLowConf = true) }
+
+        val stitched = ThermalAlignmentTxt.stitchSlidingWindowPoses(
+            windowChunks = chunks,
+            windowOutputs = listOf(win0, win1, win2),
+            sampleStride = 2,
+        )
+        assertEquals(8, stitched.size)
+        for (kfIdx in 0 until 8) {
+            val got = stitched[kfIdx]
+            assertNotNull(got, "Missing stitched keyframe $kfIdx")
+            val ref = globalViews[kfIdx]
+            for (p in 0 until nPts) {
+                if (ref.conf[p] < 1.0f) continue
+                assertEquals(ref.worldPtsGl[3 * p], got.worldPtsGl[3 * p], 1e-3f)
+                assertEquals(ref.worldPtsGl[3 * p + 1], got.worldPtsGl[3 * p + 1], 1e-3f)
+                assertEquals(ref.worldPtsGl[3 * p + 2], got.worldPtsGl[3 * p + 2], 1e-3f)
+            }
+        }
+    }
+
+    @Test
+    fun optimizeF3PerViewRot_warmStartRefinesAroundSeedAndRecordsScore() {
+        val h = ThermalGeometryEngine.MOGE_OUT_H
+        val w = ThermalGeometryEngine.MOGE_OUT_W
+        val nPix = h * w
+        val calib = ThermalGeometryEngine.RgbCalibration()
+        val f2 = ThermalGeometryEngine.DepthF2Calibration()
+
+        val fgX0 = 312; val fgX1 = 468; val fgY0 = 160; val fgY1 = 320
+        val zFg = 0.45; val zBg = 1.50
+        val ptsCv = FloatArray(nPix * 3)
+        val mask = FloatArray(nPix) { 1.0f }
+        val rgbU8 = ByteArray(nPix * 3)
+        for (y in 0 until h) {
+            val ry0 = (y - calib.cy) / calib.fx
+            for (x in 0 until w) {
+                val idx = y * w + x
+                val isFg = x in fgX0..fgX1 && y in fgY0..fgY1
+                val z = if (isFg) zFg else zBg
+                val rx0 = (x - calib.cx) / calib.fx
+                ptsCv[3 * idx] = (rx0 * z).toFloat()
+                ptsCv[3 * idx + 1] = (ry0 * z).toFloat()
+                ptsCv[3 * idx + 2] = z.toFloat()
+                val vByte = if (isFg) 240.toByte() else 50.toByte()
+                rgbU8[3 * idx] = vByte; rgbU8[3 * idx + 1] = vByte; rgbU8[3 * idx + 2] = vByte
+            }
+        }
+        val view = ThermalGeometryEngine.safeUnprojectMoGeGltf(ptsCv, null, mask, 1.0f, rgbU8, h, w, alreadyMetric = true)
+
+        val duWarm = 3.0
+        val p9True = f2.params9.copyOf()
+        p9True[1] = f2.params9[1] + duWarm
+        p9True[6] = -0.18
+        p9True[8] = 0.0
+        val rTrue = ThermalGeometryEngine.eulerRotMat(p9True[3], p9True[4], p9True[5])
+
+        val rawTempC = FloatArray(ThermalGeometryEngine.RAW_PIXELS) { 25.0f }
+        val subSteps = 320
+        for (iy in 0..subSteps) {
+            val y = fgY0 + (fgY1 - fgY0) * (iy.toDouble() / subSteps)
+            val ry0 = (y - calib.cy) / calib.fx
+            for (ix in 0..subSteps) {
+                val x = fgX0 + (fgX1 - fgX0) * (ix.toDouble() / subSteps)
+                val rx0 = (x - calib.cx) / calib.fx
+                val sc = 1.0 / (1.0 + calib.k1 * (rx0 * rx0 + ry0 * ry0))
+                val px = rx0 * sc * zFg; val py = ry0 * sc * zFg; val pz = zFg
+                val ptz = rTrue[2][0] * px + rTrue[2][1] * py + rTrue[2][2] * pz + p9True[8]
+                if (ptz <= 0.08) continue
+                val ptx = rTrue[0][0] * px + rTrue[0][1] * py + rTrue[0][2] * pz + p9True[6]
+                val pty = rTrue[1][0] * px + rTrue[1][1] * py + rTrue[1][2] * pz + p9True[7]
+                val proj = ThermalGeometryEngine.projectThermalBrownConrady(
+                    ptx / ptz, pty / ptz, p9True[0], p9True[1], p9True[2], f2.dist4,
+                )
+                if (proj.inR && proj.u in 0.0..(ThermalGeometryEngine.RAW_W - 1.0) &&
+                    proj.v in 0.0..(ThermalGeometryEngine.RAW_H - 1.0)
+                ) {
+                    val ui = proj.u.roundToInt().coerceIn(0, ThermalGeometryEngine.RAW_W - 1)
+                    val vi = proj.v.roundToInt().coerceIn(0, ThermalGeometryEngine.RAW_H - 1)
+                    rawTempC[vi * ThermalGeometryEngine.RAW_W + ui] = 40.0f
+                }
+            }
+        }
+
+        val seedP9 = f2.params9.copyOf()
+        seedP9[1] = f2.params9[1] + duWarm
+        val cal = ThermalGeometryEngine.calibrateMogePtsToRgbRays(view.ptsGridCv, view.validMask, h, w, calib)
+        val f3Res = ThermalGeometryEngine.optimizeF3PerViewRot(
+            ptsCalAll = arrayOf(cal.ptsCal),
+            validMasks = arrayOf(view.validMask),
+            rgbU8All = arrayOf(view.rgbU8),
+            rawTempsAll = arrayOf(rawTempC),
+            baseP9 = f2.params9,
+            dist4 = f2.dist4,
+            h = h,
+            w = w,
+            depthSafeAll = arrayOf(view.depthSafe),
+            fMogeAll = doubleArrayOf(cal.fMoge),
+            rgbCalib = calib,
+            optimizeBaseline = true,
+            initialPerViewP9 = arrayOf(seedP9),
+        )
+
+        assertEquals(1, f3Res.scores.size)
+        assertTrue(f3Res.accepted[0], "Expected warm-started F3 to refine baseline and accept")
+        assertTrue(f3Res.scores[0] > 0.35, "Expected high F3 score, got ${f3Res.scores[0]}")
+        assertEquals(seedP9[1], f3Res.perViewP9[0][1], 1e-6)
+        assertTrue(f3Res.perViewP9[0][6] < -0.14, "Expected recovered baseline tx < -0.14 m, got ${f3Res.perViewP9[0][6]}")
+        for (axis in 3..5) {
+            assertTrue(
+                abs(f3Res.perViewP9[0][axis] - seedP9[axis]) <= 0.035 + 1e-9,
+                "Warm-started angular search must stay within ±0.035 rad on axis $axis",
+            )
+        }
+
+        val identityR = arrayOf(
+            doubleArrayOf(1.0, 0.0, 0.0),
+            doubleArrayOf(0.0, 1.0, 0.0),
+            doubleArrayOf(0.0, 0.0, 1.0),
+        )
+        val fusionRes = ThermalGeometryEngine.MultiViewFusionResult(
+            viewTransforms = arrayOf(ThermalGeometryEngine.ViewTransform(1.0, identityR, doubleArrayOf(0.0, 0.0, 0.0), null, 18, 24)),
+            effCvXforms = arrayOf(ThermalGeometryEngine.EffCvTransform(1.0, identityR, doubleArrayOf(0.0, 0.0, 0.0))),
+            registrationOrder = intArrayOf(0),
+            globalMetricScale = 1.0,
+            yawSpanDeg = 0.0,
+            stageAMedianCm = 0.0,
+            stageBMedianCm = 0.0,
+            stageCMedianCm = 0.0,
+        )
+        val fused = ThermalGeometryEngine.fuseDualTierThermalMesh(
+            unprojViews = listOf(view),
+            fusionRes = fusionRes,
+            rawTempsAll = listOf(rawTempC),
+            meshStride = 4,
+            enableF3 = true,
+            panoCrop = false,
+            rgbCalib = calib,
+            baseCalib = f2,
+            initialPerViewP9 = arrayOf(seedP9),
+        )
+        assertNotNull(fused.perViewF3P9)
+        val f3Accepted = assertNotNull(fused.perViewF3Accepted)
+        val f3Scores = assertNotNull(fused.perViewF3Scores)
+        assertTrue(f3Accepted[0])
+        assertTrue(f3Scores[0] > 0.35)
+    }
+
+    @Test
+    fun safeUnprojectMoGeGltf_includeColorFloatsFalse_omitsColsWithIdenticalGeometry() {
+        val h = 120
+        val w = 160
+        val nPix = h * w
+        val pts = FloatArray(nPix * 3)
+        val mask = FloatArray(nPix) { idx -> if (idx % 97 == 0) 0.0f else 1.0f }
+        val rgbU8 = ByteArray(nPix * 3) { idx -> (idx % 251).toByte() }
+        val calib = ThermalGeometryEngine.RgbCalibration()
+        val fEff = calib.fx * (h.toDouble() / ThermalGeometryEngine.MOGE_OUT_H.toDouble())
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val i = y * w + x
+                val d = when {
+                    x == 0 && y == 0 -> Float.NaN
+                    x in 40..80 && y in 30..70 -> 1.1
+                    x > 152 -> 18.0
+                    else -> 2.8 + 0.25 * sin(x * 0.05) * cos(y * 0.04)
+                }.toDouble()
+                pts[3 * i] = (((x - w * 0.5) / fEff) * d).toFloat()
+                pts[3 * i + 1] = (((y - h * 0.5) / fEff) * d).toFloat()
+                pts[3 * i + 2] = d.toFloat()
+            }
+        }
+
+        val withCols = ThermalGeometryEngine.safeUnprojectMoGeGltf(
+            pts, null, mask, 1.0f, rgbU8, h, w, alreadyMetric = false, includeColorFloats = true,
+        )
+        val noCols = ThermalGeometryEngine.safeUnprojectMoGeGltf(
+            pts, null, mask, 1.0f, rgbU8, h, w, alreadyMetric = false, includeColorFloats = false,
+        )
+
+        assertTrue(withCols.ptsCamGltf.isNotEmpty())
+        assertEquals(withCols.ptsCamGltf.size, withCols.cols.size)
+        assertTrue(noCols.cols.isEmpty(), "Expected empty cols array when includeColorFloats=false")
+        assertContentEquals(withCols.ptsGridGltf, noCols.ptsGridGltf)
+        assertContentEquals(withCols.ptsGridCv, noCols.ptsGridCv)
+        assertContentEquals(withCols.ptsCamGltf, noCols.ptsCamGltf)
+        assertContentEquals(withCols.uvs, noCols.uvs)
+        assertContentEquals(withCols.depthSafe, noCols.depthSafe)
+        assertContentEquals(withCols.validMask, noCols.validMask)
+        assertEquals(withCols.farCap, noCols.farCap)
+        assertEquals(withCols.focal, noCols.focal)
+        assertEquals(withCols.shift, noCols.shift)
+        assertEquals(withCols.fovXDeg, noCols.fovXDeg)
+        assertEquals(withCols.fovYDeg, noCols.fovYDeg)
     }
 }

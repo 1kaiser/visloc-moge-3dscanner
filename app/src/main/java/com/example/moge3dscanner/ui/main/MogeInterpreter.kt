@@ -8,6 +8,7 @@ import android.util.Log
 import org.tensorflow.lite.Interpreter
 import org.tensorflow.lite.gpu.CompatibilityList
 import org.tensorflow.lite.gpu.GpuDelegate
+import org.tensorflow.lite.nnapi.NnApiDelegate
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -128,8 +129,10 @@ class MogeInterpreter(
         }
     }
 
+    private val interpreterLock = Any()
     private var interpreter: Interpreter? = null
     private var gpuDelegate: GpuDelegate? = null
+    private var nnapiDelegate: NnApiDelegate? = null
     private var mappedModelBuffer: MappedByteBuffer? = null
 
     var modelArch: MogeModelArch = MogeModelArch.MOGE2_VITS_480X640
@@ -193,33 +196,45 @@ class MogeInterpreter(
         }
 
     // Legacy MoGe Input buffer: 1 * 3 * 518 * 518 * 4 bytes (fits both CHW 672 and HWC 518)
-    private val inputBuffer518: ByteBuffer = ByteBuffer.allocateDirect(1 * 3 * 518 * 518 * 4).apply {
-        order(ByteOrder.nativeOrder())
+    private val inputBuffer518: ByteBuffer by lazy {
+        ByteBuffer.allocateDirect(1 * 3 * 518 * 518 * 4).apply {
+            order(ByteOrder.nativeOrder())
+        }
     }
-    private val inputFloatBuffer518: FloatBuffer = inputBuffer518.asFloatBuffer()
-    private val pixels518 = IntArray(518 * 518)
+    private val inputFloatBuffer518: FloatBuffer by lazy { inputBuffer518.asFloatBuffer() }
+    private val pixels518: IntArray by lazy { IntArray(518 * 518) }
 
     // MoGe-3 Output buffers [1, 3, 672, 672]
-    private val moge3PointsBuffer: ByteBuffer = ByteBuffer.allocateDirect(1 * 3 * 672 * 672 * 4).apply {
-        order(ByteOrder.nativeOrder())
+    private val moge3PointsBuffer: ByteBuffer by lazy {
+        ByteBuffer.allocateDirect(1 * 3 * 672 * 672 * 4).apply {
+            order(ByteOrder.nativeOrder())
+        }
     }
-    private val moge3PointsFloatBuffer: FloatBuffer = moge3PointsBuffer.asFloatBuffer()
-    private val moge3NormalsBuffer: ByteBuffer = ByteBuffer.allocateDirect(1 * 3 * 672 * 672 * 4).apply {
-        order(ByteOrder.nativeOrder())
+    private val moge3PointsFloatBuffer: FloatBuffer by lazy { moge3PointsBuffer.asFloatBuffer() }
+    private val moge3NormalsBuffer: ByteBuffer by lazy {
+        ByteBuffer.allocateDirect(1 * 3 * 672 * 672 * 4).apply {
+            order(ByteOrder.nativeOrder())
+        }
     }
-    private val moge3MaskBuffer: ByteBuffer = ByteBuffer.allocateDirect(1 * 1 * 672 * 672 * 4).apply {
-        order(ByteOrder.nativeOrder())
+    private val moge3MaskBuffer: ByteBuffer by lazy {
+        ByteBuffer.allocateDirect(1 * 1 * 672 * 672 * 4).apply {
+            order(ByteOrder.nativeOrder())
+        }
     }
     private val moge3ScaleArray = FloatArray(1)
-    private val moge3FeaturesBuffer: ByteBuffer = ByteBuffer.allocateDirect(1 * 1024 * 42 * 42 * 4).apply {
-        order(ByteOrder.nativeOrder())
+    private val moge3FeaturesBuffer: ByteBuffer by lazy {
+        ByteBuffer.allocateDirect(1 * 1024 * 42 * 42 * 4).apply {
+            order(ByteOrder.nativeOrder())
+        }
     }
 
     // Legacy MoGe v2 Output buffer [1, 518, 518, 3]
-    private val mogeV2OutputBuffer: ByteBuffer = ByteBuffer.allocateDirect(1 * 518 * 518 * 3 * 4).apply {
-        order(ByteOrder.nativeOrder())
+    private val mogeV2OutputBuffer: ByteBuffer by lazy {
+        ByteBuffer.allocateDirect(1 * 518 * 518 * 3 * 4).apply {
+            order(ByteOrder.nativeOrder())
+        }
     }
-    private val mogeV2OutputFloatBuffer: FloatBuffer = mogeV2OutputBuffer.asFloatBuffer()
+    private val mogeV2OutputFloatBuffer: FloatBuffer by lazy { mogeV2OutputBuffer.asFloatBuffer() }
 
     init {
         initModel()
@@ -314,36 +329,87 @@ class MogeInterpreter(
         mappedModelBuffer = modelBuffer
         activeModelName = loadedModel ?: MOGE2_VITS_FILENAME
 
-        val initOk = when (preferredAccelerator) {
-            InferenceAccelerator.CPU_XNNPACK -> {
-                onStatusUpdate?.invoke("Initializing $activeModelName on CPU (XNNPACK)...")
-                initCpuInterpreter(modelBuffer)
+        synchronized(interpreterLock) {
+            if (!configureLoadedInterpreter(modelBuffer)) {
+                isReady = false
+                return
             }
-            InferenceAccelerator.GPU_OPENCL -> {
-                onStatusUpdate?.invoke("Initializing $activeModelName on GPU (OpenCL)...")
-                initInterpreterWithGpuFallback(modelBuffer)
+            val interp = interpreter ?: run {
+                isReady = false
+                return
             }
+            modelArch = detectModelArch(interp)
+            isReady = true
+            loadError = null
+            val inShape = interp.getInputTensor(0).shape()
+            Log.i(TAG, "Initialized $activeModelName arch=$modelArch accel=$activeAccelerator inputShape=${inShape.joinToString()}")
         }
-        if (!initOk) {
-            return
-        }
+    }
 
-        val interp = interpreter ?: return
+    private fun detectModelArch(interp: Interpreter): MogeModelArch {
         val inShape = interp.getInputTensor(0).shape()
-        modelArch = when {
-            inShape.size == 4 && inShape[1] == ThermalGeometryEngine.MOGE_IN_H && inShape[2] == ThermalGeometryEngine.MOGE_IN_W && inShape[3] == 3 ->
+        return when {
+            inShape.size == 4 &&
+                inShape[1] == ThermalGeometryEngine.MOGE_IN_H &&
+                inShape[2] == ThermalGeometryEngine.MOGE_IN_W &&
+                inShape[3] == 3 ->
                 MogeModelArch.MOGE2_VITS_480X640
             inShape.size == 4 && inShape[1] == 3 ->
                 MogeModelArch.MOGE3_672
             else ->
                 MogeModelArch.MOGE2_LEGACY_518
         }
-        isReady = true
-        loadError = null
-        Log.i(TAG, "Initialized $activeModelName arch=$modelArch accel=$activeAccelerator inputShape=${inShape.joinToString()}")
+    }
+
+    private fun configureLoadedInterpreter(modelBuffer: MappedByteBuffer): Boolean {
+        return when (preferredAccelerator) {
+            InferenceAccelerator.CPU_XNNPACK,
+            InferenceAccelerator.HYBRID_AUTO -> {
+                onStatusUpdate?.invoke("Initializing $activeModelName on CPU (XNNPACK)...")
+                initCpuInterpreter(modelBuffer)
+            }
+            InferenceAccelerator.NNAPI_NPU -> {
+                onStatusUpdate?.invoke("Initializing $activeModelName on NPU (NNAPI)...")
+                initInterpreterWithNnapiFallback(modelBuffer)
+            }
+            InferenceAccelerator.GPU_OPENCL -> {
+                onStatusUpdate?.invoke("Initializing $activeModelName on GPU (OpenCL)...")
+                initInterpreterWithGpuFallback(modelBuffer)
+            }
+        }
+    }
+
+    private fun initInterpreterWithNnapiFallback(modelBuffer: MappedByteBuffer): Boolean {
+        try {
+            closeDelegateAndInterpreterOnly()
+            val nnapiOpts = NnApiDelegate.Options().apply {
+                setExecutionPreference(NnApiDelegate.Options.EXECUTION_PREFERENCE_SUSTAINED_SPEED)
+                setUseNnapiCpu(false)
+                setAllowFp16(true)
+                setCacheDir(context.codeCacheDir.absolutePath)
+                setModelToken(activeModelName)
+            }
+            val delegate = NnApiDelegate(nnapiOpts)
+            nnapiDelegate = delegate
+            val options = Interpreter.Options().apply { addDelegate(delegate) }
+            modelBuffer.rewind()
+            val interp = Interpreter(modelBuffer, options)
+            if (delegate.hasErrors()) {
+                interp.close()
+                throw IllegalStateException("NNAPI delegate reported init error errno=${delegate.getNnapiErrno()}")
+            }
+            interpreter = interp
+            activeAccelerator = "NPU (NNAPI)"
+            return true
+        } catch (nnapiException: Throwable) {
+            Log.w(TAG, "NNAPI Delegate init failed; falling back to CPU XNNPACK", nnapiException)
+            closeDelegateAndInterpreterOnly()
+        }
+        return initCpuInterpreter(modelBuffer)
     }
 
     private fun initInterpreterWithGpuFallback(modelBuffer: MappedByteBuffer): Boolean {
+        closeDelegateAndInterpreterOnly()
         var gpuSupported = false
         var bestGpuOpts: GpuDelegate.Options? = null
         try {
@@ -396,7 +462,7 @@ class MogeInterpreter(
 
     private fun fallbackToCpu(): Boolean {
         val buf = mappedModelBuffer ?: return false
-        Log.w(TAG, "Runtime GPU inference failed for $activeModelName; switching to CPU (XNNPACK)")
+        Log.w(TAG, "Runtime $activeAccelerator inference failed for $activeModelName; switching to CPU (XNNPACK)")
         val ok = initCpuInterpreter(buf)
         if (ok) {
             onStatusUpdate?.invoke("Switched $activeModelName to CPU (XNNPACK)")
@@ -409,6 +475,47 @@ class MogeInterpreter(
         interpreter = null
         try { gpuDelegate?.close() } catch (_: Throwable) {}
         gpuDelegate = null
+        try { nnapiDelegate?.close() } catch (_: Throwable) {}
+        nnapiDelegate = null
+    }
+
+    /**
+     * Releases the active LiteRT interpreter and hardware delegates while keeping the mapped model
+     * buffer and architecture metadata so external multi-view runners (LoopViM) can reuse RAM.
+     */
+    fun releaseForExternalInference() {
+        synchronized(interpreterLock) {
+            if (interpreter == null && gpuDelegate == null && nnapiDelegate == null && !isReady) {
+                return
+            }
+            closeDelegateAndInterpreterOnly()
+            isReady = false
+            Log.i(TAG, "Released MoGe interpreter to free native RAM")
+        }
+    }
+
+    /**
+     * Reloads the LiteRT interpreter from the retained mapped model buffer if previously released.
+     */
+    fun ensureInterpreterLoaded(): Boolean = synchronized(interpreterLock) {
+        if (interpreter != null && isReady) return true
+        val buf = mappedModelBuffer ?: return false
+        val t0 = System.currentTimeMillis()
+        val ok = configureLoadedInterpreter(buf)
+        if (!ok) {
+            isReady = false
+            return false
+        }
+        val interp = interpreter ?: run {
+            isReady = false
+            return false
+        }
+        modelArch = detectModelArch(interp)
+        isReady = true
+        loadError = null
+        val elapsed = System.currentTimeMillis() - t0
+        Log.i(TAG, "Reloaded MoGe interpreter in ${elapsed}ms ($activeAccelerator)")
+        true
     }
 
     private fun downloadModelFromHuggingFace(
@@ -534,18 +641,30 @@ class MogeInterpreter(
 
     /**
      * Runs dense depth/geometry inference on a calibrated landscape RGB bitmap (`640x480` 4:3 preferred).
-     * Automatically retries once on CPU XNNPACK if the GPU delegate fails during the first run.
+     * Automatically retries once on CPU XNNPACK if the GPU or NNAPI delegate fails or emits non-finite
+     * outputs during the run.
      */
-    @Synchronized
-    fun runDenseInference(orientedLandscapeRgb: Bitmap): MogeDenseOutput? {
-        if (interpreter == null) return null
+    fun runDenseInference(orientedLandscapeRgb: Bitmap): MogeDenseOutput? = synchronized(interpreterLock) {
+        if (!isReady || interpreter == null) return@synchronized null
         val t0 = System.currentTimeMillis()
-        return try {
+        try {
             val out = executeDenseInference(orientedLandscapeRgb)
-            Log.i(TAG, "runDenseInference ($activeAccelerator) completed in ${System.currentTimeMillis() - t0} ms")
+            val usingHwDelegate = gpuDelegate != null || nnapiDelegate != null
+            val delegateErrored = nnapiDelegate?.hasErrors() == true
+            if (!usingHwDelegate || (!delegateErrored && isDenseOutputValid(out))) {
+                Log.i(TAG, "runDenseInference ($activeAccelerator) completed in ${System.currentTimeMillis() - t0} ms")
+                return@synchronized out
+            }
+            if (fallbackToCpu()) {
+                val tRetry = System.currentTimeMillis()
+                val cpuOut = executeDenseInference(orientedLandscapeRgb)
+                Log.i(TAG, "runDenseInference ($activeAccelerator fallback) completed in ${System.currentTimeMillis() - tRetry} ms")
+                return@synchronized cpuOut
+            }
+            Log.w(TAG, "runDenseInference produced invalid output on $activeAccelerator")
             out
         } catch (t: Throwable) {
-            if (gpuDelegate != null && fallbackToCpu()) {
+            if ((gpuDelegate != null || nnapiDelegate != null) && fallbackToCpu()) {
                 val tRetry = System.currentTimeMillis()
                 val out = executeDenseInference(orientedLandscapeRgb)
                 Log.i(TAG, "runDenseInference ($activeAccelerator fallback) completed in ${System.currentTimeMillis() - tRetry} ms")
@@ -555,6 +674,32 @@ class MogeInterpreter(
                 null
             }
         }
+    }
+
+    private fun isDenseOutputValid(out: MogeDenseOutput?): Boolean {
+        if (out == null || !out.metricScale.isFinite()) return false
+        val pts = out.pointsRaw
+        if (pts.size < 3) return false
+        val nPix = pts.size / 3
+        val step = (nPix / 512).coerceAtLeast(1)
+        var sampled = 0
+        var finite = 0
+        var nonZero = 0
+        var i = 0
+        while (i < nPix) {
+            val px = pts[3 * i]
+            val py = pts[3 * i + 1]
+            val pz = pts[3 * i + 2]
+            sampled++
+            if (px.isFinite() && py.isFinite() && pz.isFinite()) {
+                finite++
+                if (abs(px) > 1e-6f || abs(py) > 1e-6f || abs(pz) > 1e-6f) {
+                    nonZero++
+                }
+            }
+            i += step
+        }
+        return sampled > 0 && finite * 10 >= sampled * 9 && nonZero > 0
     }
 
     private fun executeDenseInference(orientedLandscapeRgb: Bitmap): MogeDenseOutput? {
@@ -723,48 +868,48 @@ class MogeInterpreter(
         }
     }
 
-    @Synchronized
-    fun runInference(bitmap: Bitmap, stride: Int): Pair<FloatArray, FloatArray>? =
+    fun runInference(bitmap: Bitmap, stride: Int): Pair<FloatArray, FloatArray>? = synchronized(interpreterLock) {
         runInferenceWithColor(bitmap, bitmap, stride)
-
-    @Synchronized
-    fun runInferenceWithColor(depthBitmap: Bitmap, colorBitmap: Bitmap, stride: Int): Pair<FloatArray, FloatArray>? {
-        val dense = runDenseInference(depthBitmap) ?: return null
-        val unproj = ThermalGeometryEngine.safeUnprojectMoGeGltf(
-            points = dense.pointsRaw,
-            normal = dense.normals,
-            mask = dense.mask,
-            metricScale = dense.metricScale,
-            rgbU8 = dense.rgbU8,
-            h = dense.outHeight,
-            w = dense.outWidth,
-            alreadyMetric = dense.alreadyMetric,
-        )
-        val colorU8 = bitmapToRgbU8(colorBitmap, dense.outWidth, dense.outHeight)
-        val stepsX = (dense.outWidth + stride - 1) / stride
-        val stepsY = (dense.outHeight + stride - 1) / stride
-        val count = stepsX * stepsY
-        val positions = FloatArray(count * 3)
-        val colors = FloatArray(count * 3)
-        var idx = 0
-        var y = 0
-        while (y < dense.outHeight) {
-            var x = 0
-            while (x < dense.outWidth) {
-                val p = y * dense.outWidth + x
-                positions[idx * 3] = unproj.ptsGridCv[3 * p]
-                positions[idx * 3 + 1] = unproj.ptsGridCv[3 * p + 1]
-                positions[idx * 3 + 2] = unproj.ptsGridCv[3 * p + 2]
-                colors[idx * 3] = (colorU8[3 * p].toInt() and 0xFF) / 255.0f
-                colors[idx * 3 + 1] = (colorU8[3 * p + 1].toInt() and 0xFF) / 255.0f
-                colors[idx * 3 + 2] = (colorU8[3 * p + 2].toInt() and 0xFF) / 255.0f
-                idx++
-                x += stride
-            }
-            y += stride
-        }
-        return Pair(positions, colors)
     }
+
+    fun runInferenceWithColor(depthBitmap: Bitmap, colorBitmap: Bitmap, stride: Int): Pair<FloatArray, FloatArray>? =
+        synchronized(interpreterLock) {
+            val dense = runDenseInference(depthBitmap) ?: return@synchronized null
+            val unproj = ThermalGeometryEngine.safeUnprojectMoGeGltf(
+                points = dense.pointsRaw,
+                normal = dense.normals,
+                mask = dense.mask,
+                metricScale = dense.metricScale,
+                rgbU8 = dense.rgbU8,
+                h = dense.outHeight,
+                w = dense.outWidth,
+                alreadyMetric = dense.alreadyMetric,
+            )
+            val colorU8 = bitmapToRgbU8(colorBitmap, dense.outWidth, dense.outHeight)
+            val stepsX = (dense.outWidth + stride - 1) / stride
+            val stepsY = (dense.outHeight + stride - 1) / stride
+            val count = stepsX * stepsY
+            val positions = FloatArray(count * 3)
+            val colors = FloatArray(count * 3)
+            var idx = 0
+            var y = 0
+            while (y < dense.outHeight) {
+                var x = 0
+                while (x < dense.outWidth) {
+                    val p = y * dense.outWidth + x
+                    positions[idx * 3] = unproj.ptsGridCv[3 * p]
+                    positions[idx * 3 + 1] = unproj.ptsGridCv[3 * p + 1]
+                    positions[idx * 3 + 2] = unproj.ptsGridCv[3 * p + 2]
+                    colors[idx * 3] = (colorU8[3 * p].toInt() and 0xFF) / 255.0f
+                    colors[idx * 3 + 1] = (colorU8[3 * p + 1].toInt() and 0xFF) / 255.0f
+                    colors[idx * 3 + 2] = (colorU8[3 * p + 2].toInt() and 0xFF) / 255.0f
+                    idx++
+                    x += stride
+                }
+                y += stride
+            }
+            Pair(positions, colors)
+        }
 
     fun sampleColors(bitmap: Bitmap, stride: Int = 4): FloatArray {
         val outW = outputWidth
@@ -795,6 +940,9 @@ class MogeInterpreter(
     }
 
     fun close() {
-        closeDelegateAndInterpreterOnly()
+        synchronized(interpreterLock) {
+            closeDelegateAndInterpreterOnly()
+            isReady = false
+        }
     }
 }
