@@ -64,7 +64,8 @@ import java.util.Locale
 
 /**
  * Dialog allowing users to select recorded RGB + Raw Thermal datasets, pre-align frames to `.txt`,
- * export ZIP archives, and run LoopViM (`All-KF`, `S=4`, `S=16`) or Sequential IMU reconstruction.
+ * inspect/clear resumable disk caches, export ZIP archives, and run LoopViM (`All-KF`, `20-KF Disk`,
+ * `S=4`, `S=16`) or Sequential IMU reconstruction.
  */
 @Composable
 fun DatasetProcessorDialog(
@@ -88,6 +89,7 @@ fun DatasetProcessorDialog(
 
     var isProcessing by remember { mutableStateOf(false) }
     var exportingDatasetName by remember { mutableStateOf<String?>(null) }
+    var clearingCacheDatasetName by remember { mutableStateOf<String?>(null) }
     var progressText by remember { mutableStateOf("") }
     var progressFraction by remember { mutableFloatStateOf(0f) }
 
@@ -211,9 +213,28 @@ fun DatasetProcessorDialog(
                             DatasetRowCard(
                                 item = item,
                                 isSelected = (item.name == selectedDataset?.name),
-                                isActionEnabled = !isProcessing && exportingDatasetName == null,
+                                isActionEnabled = !isProcessing && exportingDatasetName == null && clearingCacheDatasetName == null,
                                 isExportingThis = (exportingDatasetName == item.name),
                                 onSelect = { selectedDataset = item },
+                                onClearCache = {
+                                    clearingCacheDatasetName = item.name
+                                    scope.launch {
+                                        withContext(Dispatchers.IO) {
+                                            DiskWorkCache.clearCache(item.directory)
+                                        }
+                                        val refreshed = withContext(Dispatchers.IO) {
+                                            DatasetBatchProcessor.listDatasets(context)
+                                        }
+                                        datasets = refreshed
+                                        selectedDataset = refreshed.firstOrNull { it.name == item.name } ?: selectedDataset
+                                        clearingCacheDatasetName = null
+                                        Toast.makeText(
+                                            context,
+                                            "✓ Cleared disk cache for ${item.name}",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                },
                                 onAlignTxt = {
                                     selectedDataset = item
                                     isProcessing = true
@@ -350,6 +371,11 @@ fun DatasetProcessorDialog(
                                     onModelReconstructed(result)
                                     onDismiss()
                                 } else {
+                                    val refreshed = withContext(Dispatchers.IO) {
+                                        DatasetBatchProcessor.listDatasets(context)
+                                    }
+                                    datasets = refreshed
+                                    selectedDataset = refreshed.firstOrNull { it.name == target.name } ?: selectedDataset
                                     Toast.makeText(context, "Reconstruction failed or empty dataset", Toast.LENGTH_SHORT).show()
                                 }
                             }
@@ -486,6 +512,12 @@ private fun LoopViMOptionsCard(
                 onClick = { onSelectTargetViews(0) }
             )
             EngineChip(
+                label = "20-KF Disk",
+                selected = targetViews == 20,
+                enabled = enabled,
+                onClick = { onSelectTargetViews(20) }
+            )
+            EngineChip(
                 label = "4-View Fast",
                 selected = targetViews == 4,
                 enabled = enabled,
@@ -520,17 +552,23 @@ private fun LoopViMOptionsCard(
                 onClick = onToggleF3
             )
         }
-        val cacheHint = if (targetViews == 0) {
-            if (shardsCached) {
-                "✓ Sliding All-KF reuses S=4 shards (up to 10 smart KFs)"
+        val cacheHint = when (targetViews) {
+            0 -> if (shardsCached) {
+                "✓ Disk-cached All-KF (10 smart KFs, S=4 sliding, resumable)"
             } else {
                 "↓ Sliding All-KF auto-downloads S=4 shards (~141 MB)"
             }
-        } else if (shardsCached) {
-            "✓ LoopViM S=$targetViews shards cached locally"
-        } else {
-            val mb = if (targetViews == 16) "~156 MB" else "~141 MB"
-            "↓ LoopViM S=$targetViews shards auto-download ($mb on first run)"
+            20 -> if (shardsCached) {
+                "✓ Disk-cached 20-KF Disk (20 smart KFs, S=4 sliding, resumable)"
+            } else {
+                "↓ Disk 20-KF auto-downloads S=4 shards (~141 MB)"
+            }
+            else -> if (shardsCached) {
+                "✓ LoopViM S=$targetViews shards cached locally"
+            } else {
+                val mb = if (targetViews == 16) "~156 MB" else "~141 MB"
+                "↓ LoopViM S=$targetViews shards auto-download ($mb on first run)"
+            }
         }
         Text(
             text = cacheHint,
@@ -548,6 +586,7 @@ private fun DatasetRowCard(
     isActionEnabled: Boolean,
     isExportingThis: Boolean,
     onSelect: () -> Unit,
+    onClearCache: () -> Unit,
     onAlignTxt: () -> Unit,
     onExportZip: () -> Unit,
 ) {
@@ -555,6 +594,12 @@ private fun DatasetRowCard(
         SimpleDateFormat("MMM dd HH:mm", Locale.US).format(Date(item.timestamp))
     }
     val sumBadge = if (item.hasAlignmentSummary) " • ✓ sum" else ""
+    val hasDiskCache = item.cachedMogeCount > 0 || item.cacheSizeMb > 0.05f
+    val cacheBadge = if (hasDiskCache) {
+        String.format(Locale.US, " • 💾 %dd (%.1fMB)", item.cachedMogeCount, item.cacheSizeMb)
+    } else {
+        ""
+    }
     val borderColor = if (isSelected) Color(0xFF00E5FF) else Color(0xFF2E3038)
     val bgColor = if (isSelected) Color(0xFF00E5FF).copy(alpha = 0.15f) else Color(0xFF141518)
 
@@ -590,7 +635,7 @@ private fun DatasetRowCard(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "$dateStr • ${item.frameCount} RGB • ${item.rawThermalCount} RAW • ${item.alignedTxtCount} .txt$sumBadge",
+                    text = "$dateStr • ${item.frameCount} RGB • ${item.rawThermalCount} RAW • ${item.alignedTxtCount} .txt$sumBadge$cacheBadge",
                     fontFamily = FontFamily.Monospace,
                     fontSize = 8.sp,
                     color = Color.Gray,
@@ -604,6 +649,13 @@ private fun DatasetRowCard(
             horizontalArrangement = Arrangement.End,
             verticalAlignment = Alignment.CenterVertically
         ) {
+            DialogActionPill(
+                label = "🧹 Cache",
+                accentColor = Color(0xFFFFB74D),
+                enabled = isActionEnabled && hasDiskCache,
+                onClick = onClearCache,
+            )
+            Spacer(Modifier.width(6.dp))
             DialogActionPill(
                 label = "📐 .txt",
                 accentColor = Color(0xFF69F0AE),

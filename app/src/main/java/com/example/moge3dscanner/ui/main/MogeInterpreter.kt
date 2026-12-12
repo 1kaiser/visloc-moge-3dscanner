@@ -49,7 +49,7 @@ data class MogeDenseOutput(
  */
 class MogeInterpreter(
     private val context: Context,
-    val preferredAccelerator: InferenceAccelerator = ThermalCalibrationManager.getPreferredAccelerator(context),
+    preferredAccelerator: InferenceAccelerator = ThermalCalibrationManager.getPreferredAccelerator(context),
     private val onStatusUpdate: ((String) -> Unit)? = null
 ) {
 
@@ -127,12 +127,23 @@ class MogeInterpreter(
             }
             return out
         }
+
+        internal fun normalizeMogeAccelerator(accel: InferenceAccelerator): InferenceAccelerator =
+            when (accel) {
+                InferenceAccelerator.HYBRID_AUTO -> InferenceAccelerator.CPU_XNNPACK
+                else -> accel
+            }
     }
+
+    @Volatile
+    var preferredAccelerator: InferenceAccelerator = preferredAccelerator
+        private set
 
     private val interpreterLock = Any()
     private var interpreter: Interpreter? = null
     private var gpuDelegate: GpuDelegate? = null
     private var nnapiDelegate: NnApiDelegate? = null
+    private var loadedRequestedAccelerator: InferenceAccelerator? = null
     private var mappedModelBuffer: MappedByteBuffer? = null
 
     var modelArch: MogeModelArch = MogeModelArch.MOGE2_VITS_480X640
@@ -330,7 +341,7 @@ class MogeInterpreter(
         activeModelName = loadedModel ?: MOGE2_VITS_FILENAME
 
         synchronized(interpreterLock) {
-            if (!configureLoadedInterpreter(modelBuffer)) {
+            if (!configureLoadedInterpreter(modelBuffer, preferredAccelerator)) {
                 isReady = false
                 return
             }
@@ -361,8 +372,11 @@ class MogeInterpreter(
         }
     }
 
-    private fun configureLoadedInterpreter(modelBuffer: MappedByteBuffer): Boolean {
-        return when (preferredAccelerator) {
+    private fun configureLoadedInterpreter(
+        modelBuffer: MappedByteBuffer,
+        targetAccelerator: InferenceAccelerator = preferredAccelerator,
+    ): Boolean {
+        val ok = when (targetAccelerator) {
             InferenceAccelerator.CPU_XNNPACK,
             InferenceAccelerator.HYBRID_AUTO -> {
                 onStatusUpdate?.invoke("Initializing $activeModelName on CPU (XNNPACK)...")
@@ -377,6 +391,10 @@ class MogeInterpreter(
                 initInterpreterWithGpuFallback(modelBuffer)
             }
         }
+        if (ok) {
+            loadedRequestedAccelerator = normalizeMogeAccelerator(targetAccelerator)
+        }
+        return ok
     }
 
     private fun initInterpreterWithNnapiFallback(modelBuffer: MappedByteBuffer): Boolean {
@@ -465,6 +483,7 @@ class MogeInterpreter(
         Log.w(TAG, "Runtime $activeAccelerator inference failed for $activeModelName; switching to CPU (XNNPACK)")
         val ok = initCpuInterpreter(buf)
         if (ok) {
+            loadedRequestedAccelerator = InferenceAccelerator.CPU_XNNPACK
             onStatusUpdate?.invoke("Switched $activeModelName to CPU (XNNPACK)")
         }
         return ok
@@ -477,6 +496,7 @@ class MogeInterpreter(
         gpuDelegate = null
         try { nnapiDelegate?.close() } catch (_: Throwable) {}
         nnapiDelegate = null
+        loadedRequestedAccelerator = null
     }
 
     /**
@@ -495,13 +515,19 @@ class MogeInterpreter(
     }
 
     /**
-     * Reloads the LiteRT interpreter from the retained mapped model buffer if previously released.
+     * Reloads the LiteRT interpreter from the retained mapped model buffer if previously released
+     * or if a different [targetAccelerator] is requested.
      */
-    fun ensureInterpreterLoaded(): Boolean = synchronized(interpreterLock) {
-        if (interpreter != null && isReady) return true
+    fun ensureInterpreterLoaded(
+        targetAccelerator: InferenceAccelerator = preferredAccelerator,
+    ): Boolean = synchronized(interpreterLock) {
+        val desired = normalizeMogeAccelerator(targetAccelerator)
+        if (interpreter != null && isReady && loadedRequestedAccelerator == desired) {
+            return true
+        }
         val buf = mappedModelBuffer ?: return false
         val t0 = System.currentTimeMillis()
-        val ok = configureLoadedInterpreter(buf)
+        val ok = configureLoadedInterpreter(buf, targetAccelerator)
         if (!ok) {
             isReady = false
             return false
@@ -516,6 +542,11 @@ class MogeInterpreter(
         val elapsed = System.currentTimeMillis() - t0
         Log.i(TAG, "Reloaded MoGe interpreter in ${elapsed}ms ($activeAccelerator)")
         true
+    }
+
+    fun switchAccelerator(targetAccelerator: InferenceAccelerator): Boolean {
+        preferredAccelerator = targetAccelerator
+        return ensureInterpreterLoaded(targetAccelerator)
     }
 
     private fun downloadModelFromHuggingFace(

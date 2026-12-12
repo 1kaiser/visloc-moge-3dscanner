@@ -496,11 +496,7 @@ class DatasetRecorder(private val context: Context) {
         }
 
         fun writeStoredZipToStream(rawOut: OutputStream, datasetDir: File): Int {
-            if (!datasetDir.exists() || !datasetDir.isDirectory) return 0
-            val files = datasetDir.walkTopDown()
-                .filter { it.isFile }
-                .sortedBy { it.relativeTo(datasetDir).invariantSeparatorsPath }
-                .toList()
+            val files = collectExportFiles(datasetDir)
             if (files.isEmpty()) return 0
             val buf = ByteArray(IO_BUFFER_BYTES)
             writeStoredZipStream(rawOut, datasetDir, files, buf)
@@ -515,11 +511,7 @@ class DatasetRecorder(private val context: Context) {
         }
 
         fun exportDatasetZipToDownloads(context: Context, datasetDir: File): String? {
-            if (!datasetDir.exists() || !datasetDir.isDirectory) return null
-            val files = datasetDir.walkTopDown()
-                .filter { it.isFile }
-                .sortedBy { it.relativeTo(datasetDir).invariantSeparatorsPath }
-                .toList()
+            val files = collectExportFiles(datasetDir)
             if (files.isEmpty()) return null
 
             val zipName = "${datasetDir.name}.zip"
@@ -578,6 +570,23 @@ class DatasetRecorder(private val context: Context) {
                     null
                 }
             }
+        }
+
+        private fun collectExportFiles(datasetDir: File): List<File> {
+            if (!datasetDir.exists() || !datasetDir.isDirectory) return emptyList()
+            val workPrefix = "${DiskWorkCache.WORK_CACHE_DIR_NAME}/"
+            return datasetDir.walkTopDown()
+                .onEnter { dir ->
+                    dir == datasetDir ||
+                        dir.relativeTo(datasetDir).invariantSeparatorsPath != DiskWorkCache.WORK_CACHE_DIR_NAME
+                }
+                .filter { file ->
+                    if (!file.isFile) return@filter false
+                    val rel = file.relativeTo(datasetDir).invariantSeparatorsPath
+                    rel != DiskWorkCache.WORK_CACHE_DIR_NAME && !rel.startsWith(workPrefix)
+                }
+                .sortedBy { it.relativeTo(datasetDir).invariantSeparatorsPath }
+                .toList()
         }
 
         private fun writeStoredZipStream(

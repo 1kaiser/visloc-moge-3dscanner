@@ -649,6 +649,74 @@ object ThermalGeometryEngine {
         )
     }
 
+    /**
+     * Reconstructs an [UnprojectedView] from compact binary cache payloads (`depthSafe`,
+     * `validMask`, `rgbU8`, `ptsGridCv`) without allocating `cols`.
+     */
+    fun reconstructUnprojectedViewFromCompact(
+        h: Int,
+        w: Int,
+        depthSafe: FloatArray,
+        validMask: ByteArray,
+        rgbU8: ByteArray,
+        ptsGridCv: FloatArray,
+        farCap: Float,
+        focal: Double,
+        shift: Double,
+        fovXDeg: Double,
+        fovYDeg: Double,
+    ): UnprojectedView {
+        val n = h * w
+        val ptsGridGltf = FloatArray(n * 3)
+        var outCount = 0
+        for (idx in 0 until n) {
+            if (validMask[idx].toInt() == 0) continue
+            val gOff = 3 * idx
+            ptsGridGltf[gOff] = ptsGridCv[gOff]
+            ptsGridGltf[gOff + 1] = -ptsGridCv[gOff + 1]
+            ptsGridGltf[gOff + 2] = -ptsGridCv[gOff + 2]
+            outCount++
+        }
+
+        val ptsCamGltf = FloatArray(outCount * 3)
+        val uvs = FloatArray(outCount * 2)
+        var k = 0
+        for (y in 0 until h) {
+            val vNorm = if (h > 1) y.toFloat() / (h - 1).toFloat() else 0f
+            for (x in 0 until w) {
+                val idx = y * w + x
+                if (validMask[idx].toInt() == 0) continue
+                val gOff = 3 * idx
+                val pOff = 3 * k
+                ptsCamGltf[pOff] = ptsGridGltf[gOff]
+                ptsCamGltf[pOff + 1] = ptsGridGltf[gOff + 1]
+                ptsCamGltf[pOff + 2] = ptsGridGltf[gOff + 2]
+                val uvOff = 2 * k
+                uvs[uvOff] = if (w > 1) x.toFloat() / (w - 1).toFloat() else 0f
+                uvs[uvOff + 1] = vNorm
+                k++
+            }
+        }
+
+        return UnprojectedView(
+            h = h,
+            w = w,
+            depthSafe = depthSafe,
+            validMask = validMask,
+            ptsGridGltf = ptsGridGltf,
+            ptsGridCv = ptsGridCv,
+            rgbU8 = rgbU8,
+            farCap = farCap,
+            focal = focal,
+            shift = shift,
+            fovXDeg = fovXDeg,
+            fovYDeg = fovYDeg,
+            ptsCamGltf = ptsCamGltf,
+            uvs = uvs,
+            cols = FloatArray(0),
+        )
+    }
+
     // -------------------------------------------------------------------------
     // RGB Camera Ray Harmonization & Brown-Conrady HT-203U Thermal Calibration
     // -------------------------------------------------------------------------
@@ -1106,7 +1174,7 @@ object ThermalGeometryEngine {
         return out
     }
 
-    private fun buildHoleFreeOcclusionPts(
+    internal fun buildHoleFreeOcclusionPts(
         depthSafe: FloatArray,
         h: Int,
         w: Int,
@@ -1163,7 +1231,7 @@ object ThermalGeometryEngine {
         return Pair(ptsOcc, occMask)
     }
 
-    private fun buildThermalOcclusionZBuffer(
+    internal fun buildThermalOcclusionZBuffer(
         ptsOcc: FloatArray,
         occMask: ByteArray,
         nPix: Int,
@@ -1756,7 +1824,7 @@ object ThermalGeometryEngine {
         }
     }
 
-    private class SpatialHash3D(val pts: FloatArray, cellSize: Double) {
+    internal class SpatialHash3D(val pts: FloatArray, cellSize: Double) {
         val n: Int = pts.size / 3
         private val invCell: Double = 1.0 / max(cellSize, 1e-3)
         private val buckets = HashMap<Long, IntBucket>(n.coerceAtLeast(16))
@@ -2273,7 +2341,7 @@ object ThermalGeometryEngine {
     // Dual-Tier Radiometric Thermal Mesh Fusion (Multi-View & Single-View)
     // -------------------------------------------------------------------------
 
-    private class ViewGridMesh(
+    internal class ViewGridMesh(
         val positions: FloatArray,
         val normals: FloatArray,
         val colorsRgbU8: ByteArray,
@@ -2281,14 +2349,14 @@ object ThermalGeometryEngine {
         val srcMap: IntArray,
     )
 
-    private class ThermalOnlySubmesh(
+    internal class ThermalOnlySubmesh(
         val positions: FloatArray,
         val normals: FloatArray,
         val colorsU8: ByteArray,
         val indices: IntArray,
     )
 
-    private fun buildViewGridMesh(
+    internal fun buildViewGridMesh(
         uv: UnprojectedView,
         tr: ViewTransform,
         meshStride: Int,
@@ -2427,7 +2495,7 @@ object ThermalGeometryEngine {
         return ViewGridMesh(pArr, nArr, cArr, fArr, srcMap)
     }
 
-    private fun buildFusedColorsU8(colorsRgbU8: ByteArray, colorsThermalU8: ByteArray, tempC: FloatArray): ByteArray {
+    internal fun buildFusedColorsU8(colorsRgbU8: ByteArray, colorsThermalU8: ByteArray, tempC: FloatArray): ByteArray {
         val totalVerts = tempC.size
         val out = ByteArray(totalVerts * 3)
         for (v in 0 until totalVerts) {
@@ -2444,7 +2512,7 @@ object ThermalGeometryEngine {
         return out
     }
 
-    private fun extractThermalOnlySubmesh(
+    internal fun extractThermalOnlySubmesh(
         positions: FloatArray,
         normals: FloatArray,
         colorsThermalU8: ByteArray,
@@ -2962,6 +3030,100 @@ object ThermalGeometryEngine {
     // Binary GLB (Unlit KHR_materials_unlit + VEC4 UNSIGNED_SHORT) & Radiometric PLY
     // -------------------------------------------------------------------------
 
+    fun srgbU8ToLinearU16(u8Byte: Byte): Short {
+        val s = (u8Byte.toInt() and 0xFF) / 255.0
+        val lin = if (s <= 0.04045) s / 12.92 else ((s + 0.055) / 1.055).pow(2.4)
+        return (lin * 65535.0).roundToInt().coerceIn(0, 65535).toShort()
+    }
+
+    fun buildGlbPrefixBytes(
+        vCount: Int,
+        idxCount: Int,
+        hasNormals: Boolean,
+        minB: FloatArray,
+        maxB: FloatArray,
+        nodeName: String = "LoopViMMesh",
+        generator: String = "visloc-moge-loopvim-android-v3",
+        latitude: Double? = null,
+        longitude: Double? = null,
+    ): ByteArray {
+        fun pad4(n: Int) = (n + 3) and 3.inv()
+        val safeMin = if (vCount == 0) floatArrayOf(0f, 0f, 0f) else minB
+        val safeMax = if (vCount == 0) floatArrayOf(0f, 0f, 0f) else maxB
+        val useNormals = hasNormals && vCount > 0
+
+        val posBytesLen = vCount * 3 * 4
+        val colBytesLen = vCount * 4 * 2
+        val nrmBytesLen = if (useNormals) vCount * 3 * 4 else 0
+        val idxBytesLen = idxCount * 4
+
+        val posOffset = 0
+        val colOffset = pad4(posBytesLen)
+        val nrmOffset = colOffset + pad4(colBytesLen)
+        val idxOffset = nrmOffset + pad4(nrmBytesLen)
+        val binLen = idxOffset + pad4(idxBytesLen)
+
+        val bvsJson = StringBuilder()
+        bvsJson.append("""{"buffer":0,"byteOffset":$posOffset,"byteLength":$posBytesLen,"target":34962},""")
+        bvsJson.append("""{"buffer":0,"byteOffset":$colOffset,"byteLength":$colBytesLen,"target":34962},""")
+        var accIdx = 2
+        val accJson = StringBuilder()
+        accJson.append(
+            """{"bufferView":0,"componentType":5126,"count":$vCount,"type":"VEC3","min":[${safeMin[0]},${safeMin[1]},${safeMin[2]}],"max":[${safeMax[0]},${safeMax[1]},${safeMax[2]}]},"""
+        )
+        accJson.append("""{"bufferView":1,"componentType":5123,"normalized":true,"count":$vCount,"type":"VEC4"},""")
+
+        val attrsJson = StringBuilder(""""POSITION":0,"COLOR_0":1""")
+        var nextBv = 2
+        if (useNormals) {
+            bvsJson.append("""{"buffer":0,"byteOffset":$nrmOffset,"byteLength":$nrmBytesLen,"target":34962},""")
+            attrsJson.append(""","NORMAL":$accIdx""")
+            accJson.append("""{"bufferView":$nextBv,"componentType":5126,"count":$vCount,"type":"VEC3"},""")
+            accIdx++
+            nextBv++
+        }
+        bvsJson.append("""{"buffer":0,"byteOffset":$idxOffset,"byteLength":$idxBytesLen,"target":34963}""")
+        accJson.append("""{"bufferView":$nextBv,"componentType":5125,"count":$idxCount,"type":"SCALAR"}""")
+
+        val gpsExtras = if (latitude != null && longitude != null) {
+            ""","extras":{"gps_latitude":$latitude,"gps_longitude":$longitude}"""
+        } else {
+            ""
+        }
+
+        val gltfJson = """
+            {
+              "asset":{"version":"2.0","generator":"$generator"$gpsExtras},
+              "extensionsUsed":["KHR_materials_unlit"],
+              "scene":0,
+              "scenes":[{"nodes":[0]}],
+              "nodes":[{"name":"$nodeName","mesh":0}],
+              "meshes":[{"name":"$nodeName","primitives":[{"attributes":{$attrsJson},"indices":$accIdx,"material":0,"mode":4}]}],
+              "materials":[{"name":"$nodeName","pbrMetallicRoughness":{"metallicFactor":0.0,"roughnessFactor":1.0},"extensions":{"KHR_materials_unlit":{}},"doubleSided":true}],
+              "buffers":[{"byteLength":$binLen}],
+              "bufferViews":[$bvsJson],
+              "accessors":[$accJson]
+            }
+        """.trimIndent().replace("\n", "")
+
+        val jsonBytes = gltfJson.encodeToByteArray()
+        val jsonPad = pad4(jsonBytes.size)
+        val totalLen = 12 + 8 + jsonPad + 8 + binLen
+        val prefix = ByteArray(12 + 8 + jsonPad + 8)
+        val w = LittleEndianWriter(prefix)
+
+        w.putInt(0x46546C67)
+        w.putInt(2)
+        w.putInt(totalLen)
+        w.putInt(jsonPad)
+        w.putInt(0x4E4F534A)
+        w.putBytes(jsonBytes)
+        for (i in jsonBytes.size until jsonPad) w.putByte(0x20.toByte())
+        w.putInt(binLen)
+        w.putInt(0x004E4942)
+        return prefix
+    }
+
     fun exportMeshToGlb(
         positions: FloatArray,
         colorsU8: ByteArray,
@@ -3001,68 +3163,21 @@ object ThermalGeometryEngine {
         val idxOffset = nrmOffset + pad4(nrmBytesLen)
         val binLen = idxOffset + pad4(idxBytesLen)
 
-        val bvsJson = StringBuilder()
-        bvsJson.append("""{"buffer":0,"byteOffset":$posOffset,"byteLength":$posBytesLen,"target":34962},""")
-        bvsJson.append("""{"buffer":0,"byteOffset":$colOffset,"byteLength":$colBytesLen,"target":34962},""")
-        var accIdx = 2
-        val accJson = StringBuilder()
-        accJson.append(
-            """{"bufferView":0,"componentType":5126,"count":$vCount,"type":"VEC3","min":[${minB[0]},${minB[1]},${minB[2]}],"max":[${maxB[0]},${maxB[1]},${maxB[2]}]},"""
+        val prefix = buildGlbPrefixBytes(
+            vCount = vCount,
+            idxCount = indices.size,
+            hasNormals = hasNormals,
+            minB = minB,
+            maxB = maxB,
+            nodeName = nodeName,
+            generator = generator,
+            latitude = latitude,
+            longitude = longitude,
         )
-        accJson.append("""{"bufferView":1,"componentType":5123,"normalized":true,"count":$vCount,"type":"VEC4"},""")
-
-        val attrsJson = StringBuilder(""""POSITION":0,"COLOR_0":1""")
-        var nextBv = 2
-        if (hasNormals) {
-            bvsJson.append("""{"buffer":0,"byteOffset":$nrmOffset,"byteLength":$nrmBytesLen,"target":34962},""")
-            attrsJson.append(""","NORMAL":$accIdx""")
-            accJson.append("""{"bufferView":$nextBv,"componentType":5126,"count":$vCount,"type":"VEC3"},""")
-            accIdx++
-            nextBv++
-        }
-        bvsJson.append("""{"buffer":0,"byteOffset":$idxOffset,"byteLength":$idxBytesLen,"target":34963}""")
-        accJson.append("""{"bufferView":$nextBv,"componentType":5125,"count":${indices.size},"type":"SCALAR"}""")
-
-        val gpsExtras = if (latitude != null && longitude != null) {
-            ""","extras":{"gps_latitude":$latitude,"gps_longitude":$longitude}"""
-        } else {
-            ""
-        }
-
-        val gltfJson = """
-            {
-              "asset":{"version":"2.0","generator":"$generator"$gpsExtras},
-              "extensionsUsed":["KHR_materials_unlit"],
-              "scene":0,
-              "scenes":[{"nodes":[0]}],
-              "nodes":[{"name":"$nodeName","mesh":0}],
-              "meshes":[{"name":"$nodeName","primitives":[{"attributes":{$attrsJson},"indices":$accIdx,"material":0,"mode":4}]}],
-              "materials":[{"name":"$nodeName","pbrMetallicRoughness":{"metallicFactor":0.0,"roughnessFactor":1.0},"extensions":{"KHR_materials_unlit":{}},"doubleSided":true}],
-              "buffers":[{"byteLength":$binLen}],
-              "bufferViews":[$bvsJson],
-              "accessors":[$accJson]
-            }
-        """.trimIndent().replace("\n", "")
-
-        val jsonBytes = gltfJson.encodeToByteArray()
-        val jsonPad = pad4(jsonBytes.size)
-        val totalLen = 12 + 8 + jsonPad + 8 + binLen
-        val out = ByteArray(totalLen)
-        val w = LittleEndianWriter(out)
-
-        w.putInt(0x46546C67)
-        w.putInt(2)
-        w.putInt(totalLen)
-        w.putInt(jsonPad)
-        w.putInt(0x4E4F534A)
-        w.putBytes(jsonBytes)
-        for (i in jsonBytes.size until jsonPad) w.putByte(0x20.toByte())
-
-        val binStart = 20 + jsonPad
-        w.pos = binStart
-        w.putInt(binLen)
-        w.putInt(0x004E4942)
-        val dataStart = binStart + 8
+        val out = ByteArray(prefix.size + binLen)
+        prefix.copyInto(out, 0)
+        val w = LittleEndianWriter(out, prefix.size)
+        val dataStart = prefix.size
 
         w.pos = dataStart + posOffset
         for (i in 0 until vCount * 3) w.putFloat(positions[i])
@@ -3070,10 +3185,7 @@ object ThermalGeometryEngine {
         w.pos = dataStart + colOffset
         for (i in 0 until vCount) {
             for (ch in 0 until 3) {
-                val s = (colorsU8[3 * i + ch].toInt() and 0xFF) / 255.0
-                val lin = if (s <= 0.04045) s / 12.92 else ((s + 0.055) / 1.055).pow(2.4)
-                val u16 = (lin * 65535.0).roundToInt().coerceIn(0, 65535)
-                w.putShort(u16.toShort())
+                w.putShort(srgbU8ToLinearU16(colorsU8[3 * i + ch]))
             }
             w.putShort(65535.toShort())
         }
@@ -3089,14 +3201,11 @@ object ThermalGeometryEngine {
         return out
     }
 
-    fun exportRadiometricPly(
-        positions: FloatArray,
-        colorsU8: ByteArray,
-        tempC: FloatArray,
+    fun buildRadiometricPlyHeaderBytes(
+        vertexCount: Int,
         latitude: Double? = null,
         longitude: Double? = null,
     ): ByteArray {
-        val n = positions.size / 3
         val headerLines = ArrayList<String>(12)
         headerLines.add("ply")
         headerLines.add("format binary_little_endian 1.0")
@@ -3104,7 +3213,7 @@ object ThermalGeometryEngine {
             headerLines.add("comment gps_latitude: $latitude")
             headerLines.add("comment gps_longitude: $longitude")
         }
-        headerLines.add("element vertex $n")
+        headerLines.add("element vertex $vertexCount")
         headerLines.add("property float x")
         headerLines.add("property float y")
         headerLines.add("property float z")
@@ -3113,7 +3222,18 @@ object ThermalGeometryEngine {
         headerLines.add("property uchar blue")
         headerLines.add("property float temperature_c")
         headerLines.add("end_header\n")
-        val hdrBytes = headerLines.joinToString("\n").encodeToByteArray()
+        return headerLines.joinToString("\n").encodeToByteArray()
+    }
+
+    fun exportRadiometricPly(
+        positions: FloatArray,
+        colorsU8: ByteArray,
+        tempC: FloatArray,
+        latitude: Double? = null,
+        longitude: Double? = null,
+    ): ByteArray {
+        val n = positions.size / 3
+        val hdrBytes = buildRadiometricPlyHeaderBytes(n, latitude, longitude)
         val stride = 19 // 3*f32 + 3*u8 + 1*f32
         val out = ByteArray(hdrBytes.size + n * stride)
         hdrBytes.copyInto(out, 0)

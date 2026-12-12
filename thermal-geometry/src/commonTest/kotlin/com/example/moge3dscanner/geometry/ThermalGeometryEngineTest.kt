@@ -1112,4 +1112,377 @@ class ThermalGeometryEngineTest {
         assertEquals(withCols.fovXDeg, noCols.fovXDeg)
         assertEquals(withCols.fovYDeg, noCols.fovYDeg)
     }
+
+    @Test
+    fun outOfCoreFusion_streamedMatchesPanoramicBitForBit() {
+        val h = 120
+        val w = 160
+        val nPix = h * w
+        val calib = ThermalGeometryEngine.RgbCalibration()
+        val fEff = calib.fx * (h.toDouble() / ThermalGeometryEngine.MOGE_OUT_H.toDouble())
+        val cxEff = w * 0.5
+        val cyEff = h * 0.5
+        val mask = FloatArray(nPix) { 1.0f }
+
+        val views = List(3) { v ->
+            val rgbU8 = ByteArray(nPix * 3) { ((v * 50 + it) % 255).toByte() }
+            val pts = FloatArray(nPix * 3)
+            val scalePerturb = 1.0 - v * 0.06
+            for (y in 0 until h) {
+                for (x in 0 until w) {
+                    val i = y * w + x
+                    val d = (2.8 + 0.25 * sin(x * 0.05 + v * 0.2) * cos(y * 0.04)) * scalePerturb
+                    pts[3 * i] = (((x - cxEff) / fEff) * d).toFloat()
+                    pts[3 * i + 1] = (((y - cyEff) / fEff) * d).toFloat()
+                    pts[3 * i + 2] = d.toFloat()
+                }
+            }
+            ThermalGeometryEngine.safeUnprojectMoGeGltf(
+                pts, null, mask, 1.0f, rgbU8, h, w, alreadyMetric = true, includeColorFloats = false,
+            )
+        }
+
+        val svH = ThermalGeometryEngine.SOLV_H
+        val svW = ThermalGeometryEngine.SOLV_W
+        val svConf = FloatArray(svH * svW) { idx -> 1.0f + (idx % 7).toFloat() }
+        val poses = List(3) { v ->
+            val svPts = FloatArray(svH * svW * 3)
+            val rot = ThermalGeometryEngine.eulerRotMat(0.0, v * 0.12, 0.0)
+            for (y in 0 until svH) {
+                val sy = ((y.toDouble() / (svH - 1)) * (h - 1)).roundToInt().coerceIn(0, h - 1)
+                for (x in 0 until svW) {
+                    val sx = ((x.toDouble() / (svW - 1)) * (w - 1)).roundToInt().coerceIn(0, w - 1)
+                    val si = sy * w + sx
+                    val di = y * svW + x
+                    val px = views[0].ptsGridGltf[3 * si].toDouble()
+                    val py = views[0].ptsGridGltf[3 * si + 1].toDouble()
+                    val pz = views[0].ptsGridGltf[3 * si + 2].toDouble()
+                    svPts[3 * di] = (rot[0][0] * px + rot[0][1] * py + rot[0][2] * pz + v * 0.08).toFloat()
+                    svPts[3 * di + 1] = (rot[1][0] * px + rot[1][1] * py + rot[1][2] * pz).toFloat()
+                    svPts[3 * di + 2] = (rot[2][0] * px + rot[2][1] * py + rot[2][2] * pz).toFloat()
+                }
+            }
+            ThermalGeometryEngine.LoopViMPoseView(FloatArray(svH * svW) { 2.8f }, svConf, FloatArray(9), svPts)
+        }
+
+        val pano = ThermalGeometryEngine.runMultiViewFusionPanoramic(views, poses, sampleStep = 3, cloudStride = 1)
+        val streamed = OutOfCoreFusion.runMultiViewFusionStreamed(
+            sCount = 3,
+            loadSimPair = { idx -> Pair(views[idx], poses[idx]) },
+            loadCloudView = { idx -> views[idx] },
+            sampleStep = 3,
+            cloudStride = 1,
+        )
+
+        assertEquals(pano.stageAMedianCm, streamed.stageAMedianCm, 1e-9)
+        assertEquals(pano.stageBMedianCm, streamed.stageBMedianCm, 1e-9)
+        assertEquals(pano.stageCMedianCm, streamed.stageCMedianCm, 1e-9)
+        assertEquals(pano.yawSpanDeg, streamed.yawSpanDeg, 1e-9)
+        assertEquals(pano.globalMetricScale, streamed.globalMetricScale, 1e-9)
+        assertContentEquals(pano.registrationOrder, streamed.registrationOrder)
+        for (i in 0 until 3) {
+            assertEquals(pano.viewTransforms[i].sTot, streamed.viewTransforms[i].sTot, 1e-9)
+            assertContentEquals(pano.viewTransforms[i].tTot, streamed.viewTransforms[i].tTot)
+            for (r in 0 until 3) {
+                assertContentEquals(pano.viewTransforms[i].rTot[r], streamed.viewTransforms[i].rTot[r])
+            }
+            if (pano.viewTransforms[i].smoothD == null) {
+                assertNull(streamed.viewTransforms[i].smoothD)
+            } else {
+                assertContentEquals(pano.viewTransforms[i].smoothD!!, streamed.viewTransforms[i].smoothD!!)
+            }
+        }
+    }
+
+    @Test
+    fun outOfCoreFusion_2PassMeshThermalAndSubmeshMatchMonolithic() {
+        val h = ThermalGeometryEngine.MOGE_OUT_H
+        val w = ThermalGeometryEngine.MOGE_OUT_W
+        val nPix = h * w
+        val calib = ThermalGeometryEngine.RgbCalibration()
+        val f2 = ThermalGeometryEngine.DepthF2Calibration()
+        val mask = FloatArray(nPix) { 1.0f }
+
+        val views = List(2) { v ->
+            val rgbU8 = ByteArray(nPix * 3)
+            val pts = FloatArray(nPix * 3)
+            for (y in 0 until h) {
+                for (x in 0 until w) {
+                    val i = y * w + x
+                    val d = 2.4 + 0.12 * sin(x * 0.03 + v * 0.1) * cos(y * 0.03)
+                    pts[3 * i] = (((x - calib.cx) / calib.fx) * d).toFloat()
+                    pts[3 * i + 1] = (((y - calib.cy) / calib.fx) * d).toFloat()
+                    pts[3 * i + 2] = d.toFloat()
+                    rgbU8[3 * i] = (50 + (x % 90)).toByte()
+                    rgbU8[3 * i + 1] = (110 + (y % 90)).toByte()
+                    rgbU8[3 * i + 2] = 175.toByte()
+                }
+            }
+            ThermalGeometryEngine.safeUnprojectMoGeGltf(
+                pts, null, mask, 1.0f, rgbU8, h, w, alreadyMetric = true, includeColorFloats = false,
+            )
+        }
+
+        val svH = ThermalGeometryEngine.SOLV_H
+        val svW = ThermalGeometryEngine.SOLV_W
+        val svPts = FloatArray(svH * svW * 3)
+        val svConf = FloatArray(svH * svW) { 4.0f }
+        for (y in 0 until svH) {
+            val sy = ((y.toDouble() / (svH - 1)) * (h - 1)).roundToInt().coerceIn(0, h - 1)
+            for (x in 0 until svW) {
+                val sx = ((x.toDouble() / (svW - 1)) * (w - 1)).roundToInt().coerceIn(0, w - 1)
+                val si = sy * w + sx
+                val di = y * svW + x
+                svPts[3 * di] = views[0].ptsGridGltf[3 * si]
+                svPts[3 * di + 1] = views[0].ptsGridGltf[3 * si + 1]
+                svPts[3 * di + 2] = views[0].ptsGridGltf[3 * si + 2]
+            }
+        }
+        val poses = List(2) { ThermalGeometryEngine.LoopViMPoseView(FloatArray(svH * svW) { 2.4f }, svConf, FloatArray(9), svPts) }
+
+        val fusionRes = OutOfCoreFusion.runMultiViewFusionStreamed(
+            sCount = 2,
+            loadSimPair = { idx -> Pair(views[idx], poses[idx]) },
+            loadCloudView = { idx -> views[idx] },
+        )
+        val rawTemps = List(2) { v ->
+            FloatArray(ThermalGeometryEngine.RAW_PIXELS) { idx ->
+                val x = idx % ThermalGeometryEngine.RAW_W
+                val y = idx / ThermalGeometryEngine.RAW_W
+                24.0f + (x / 256.0f) * 10.0f + (y / 192.0f) * 4.0f + v * 0.5f
+            }
+        }
+
+        val monolithic = ThermalGeometryEngine.fuseDualTierThermalMesh(
+            unprojViews = views,
+            fusionRes = fusionRes,
+            rawTempsAll = rawTemps,
+            meshStride = 4,
+            enableF3 = true,
+            panoCrop = false,
+            rgbCalib = calib,
+            baseCalib = f2,
+        )
+
+        // 2-pass out-of-core execution
+        val chunks = ArrayList<OutOfCoreFusion.StreamedViewMeshChunk>(2)
+        val metas = ArrayList<OutOfCoreFusion.ViewThermalZbufMeta>(2)
+        var vOffset = 0
+        for (i in 0 until 2) {
+            val (chunk, meta) = OutOfCoreFusion.prepareSingleViewMeshAndThermal(
+                viewIdx = i,
+                view = views[i],
+                viewTransform = fusionRes.viewTransforms[i],
+                effCvXform = fusionRes.effCvXforms[i],
+                rawTempC = rawTemps[i],
+                vertOffset = vOffset,
+                meshStride = 4,
+                enableF3 = true,
+                panoCrop = false,
+                rgbCalib = calib,
+                baseCalib = f2,
+                initialP9 = null,
+            )
+            chunks.add(chunk)
+            metas.add(meta)
+            vOffset += chunk.positions.size / 3
+        }
+
+        val allBlended = ArrayList<FloatArray>(2)
+        val allPositions = FloatArray(vOffset * 3)
+        val allNormals = FloatArray(vOffset * 3)
+        val allTempC = FloatArray(vOffset)
+        val allIndices = IntArray(chunks.sumOf { it.indices.size })
+        var pOff = 0
+        var iOff = 0
+        for (i in 0 until 2) {
+            val c = chunks[i]
+            val (blended, _) = OutOfCoreFusion.blendCrossViewThermalForChunk(
+                viewIdx = i,
+                positions = c.positions,
+                ownTempC = c.ownTempC,
+                effCvXforms = fusionRes.effCvXforms,
+                zbufMetas = metas,
+                rawTempsAll = rawTemps,
+                dist4 = f2.dist4,
+            )
+            allBlended.add(blended)
+            c.positions.copyInto(allPositions, pOff * 3)
+            c.normals.copyInto(allNormals, pOff * 3)
+            blended.copyInto(allTempC, pOff)
+            c.indices.copyInto(allIndices, iOff)
+            pOff += c.positions.size / 3
+            iOff += c.indices.size
+        }
+
+        assertEquals(monolithic.positions.size, allPositions.size)
+        assertContentEquals(monolithic.indicesRgb, allIndices)
+        for (k in allPositions.indices) {
+            assertEquals(monolithic.positions[k], allPositions[k], 1e-5f)
+            assertEquals(monolithic.normals[k], allNormals[k], 1e-5f)
+        }
+        for (v in 0 until vOffset) {
+            if (monolithic.tempC[v].isFinite()) {
+                assertTrue(allTempC[v].isFinite())
+                assertEquals(monolithic.tempC[v], allTempC[v], 1e-5f)
+            } else {
+                assertFalse(allTempC[v].isFinite())
+            }
+        }
+
+        val thSubPositions = ArrayList<Float>()
+        val thSubIndices = ArrayList<Int>()
+        var thVertOffset = 0
+        for (i in 0 until 2) {
+            val c = chunks[i]
+            val thColors = ThermalGeometryEngine.applyIronbowWhiteBg(
+                allBlended[i], monolithic.stats.tLo, monolithic.stats.tHi,
+            )
+            val sub = OutOfCoreFusion.extractThermalChunkSubmesh(
+                positions = c.positions,
+                normals = c.normals,
+                colorsThermalU8 = thColors,
+                globalIndices = c.indices,
+                viewVertOffset = c.vertOffset,
+                tempC = allBlended[i],
+                thVertOffset = thVertOffset,
+            )
+            for (x in sub.positions) thSubPositions.add(x)
+            for (idx in sub.indices) thSubIndices.add(idx)
+            thVertOffset += sub.positions.size / 3
+        }
+        assertEquals(monolithic.thOnlyIndices.size, thSubIndices.size)
+        assertEquals(monolithic.thOnlyPositions.size, thSubPositions.size)
+
+        // Verify GLB prefix, sRGB->linear u16, and PLY header helpers match monolithic outputs
+        val glbMono = ThermalGeometryEngine.exportMeshToGlb(
+            monolithic.positions, monolithic.colorsFusedU8, monolithic.indicesRgb, monolithic.normals,
+            latitude = 26.47, longitude = 73.11,
+        )
+        val minB = floatArrayOf(Float.POSITIVE_INFINITY, Float.POSITIVE_INFINITY, Float.POSITIVE_INFINITY)
+        val maxB = floatArrayOf(Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY, Float.NEGATIVE_INFINITY)
+        for (v in 0 until vOffset) {
+            for (d in 0 until 3) {
+                val p = allPositions[3 * v + d]
+                if (p < minB[d]) minB[d] = p
+                if (p > maxB[d]) maxB[d] = p
+            }
+        }
+        val glbPrefix = ThermalGeometryEngine.buildGlbPrefixBytes(
+            vCount = vOffset,
+            idxCount = allIndices.size,
+            hasNormals = true,
+            minB = minB,
+            maxB = maxB,
+            latitude = 26.47,
+            longitude = 73.11,
+        )
+        assertContentEquals(glbPrefix, glbMono.copyOf(glbPrefix.size))
+        assertEquals(0.toShort(), ThermalGeometryEngine.srgbU8ToLinearU16(0.toByte()))
+        assertEquals(65535.toShort(), ThermalGeometryEngine.srgbU8ToLinearU16(255.toByte()))
+
+        val plyMono = ThermalGeometryEngine.exportRadiometricPly(
+            monolithic.positions, monolithic.colorsThermalU8, monolithic.tempC,
+            latitude = 26.47, longitude = 73.11,
+        )
+        val plyHdr = ThermalGeometryEngine.buildRadiometricPlyHeaderBytes(vOffset, 26.47, 73.11)
+        assertContentEquals(plyHdr, plyMono.copyOf(plyHdr.size))
+    }
+
+    @Test
+    fun outOfCoreFusion_stitchWindowIntoAnchorsAndCompactUnprojectRoundTrip() {
+        // 1. Compact UnprojectedView round-trip
+        val h = 96
+        val w = 128
+        val nPix = h * w
+        val pts = FloatArray(nPix * 3)
+        val mask = FloatArray(nPix) { idx -> if (idx % 31 == 0) 0.0f else 1.0f }
+        val rgbU8 = ByteArray(nPix * 3) { (it % 240).toByte() }
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val i = y * w + x
+                val d = 2.0 + 0.1 * cos(x * 0.04) * sin(y * 0.05)
+                pts[3 * i] = (((x - w * 0.5) / 140.0) * d).toFloat()
+                pts[3 * i + 1] = (((y - h * 0.5) / 140.0) * d).toFloat()
+                pts[3 * i + 2] = d.toFloat()
+            }
+        }
+        val orig = ThermalGeometryEngine.safeUnprojectMoGeGltf(
+            pts, null, mask, 1.0f, rgbU8, h, w, alreadyMetric = false, includeColorFloats = false,
+        )
+        val rebuilt = ThermalGeometryEngine.reconstructUnprojectedViewFromCompact(
+            h = orig.h,
+            w = orig.w,
+            depthSafe = orig.depthSafe,
+            validMask = orig.validMask,
+            rgbU8 = orig.rgbU8,
+            ptsGridCv = orig.ptsGridCv,
+            farCap = orig.farCap,
+            focal = orig.focal,
+            shift = orig.shift,
+            fovXDeg = orig.fovXDeg,
+            fovYDeg = orig.fovYDeg,
+        )
+        assertTrue(rebuilt.cols.isEmpty())
+        assertContentEquals(orig.ptsGridGltf, rebuilt.ptsGridGltf)
+        assertContentEquals(orig.ptsGridCv, rebuilt.ptsGridCv)
+        assertContentEquals(orig.ptsCamGltf, rebuilt.ptsCamGltf)
+        assertContentEquals(orig.uvs, rebuilt.uvs)
+        assertContentEquals(orig.depthSafe, rebuilt.depthSafe)
+        assertContentEquals(orig.validMask, rebuilt.validMask)
+
+        // 2. Incremental stitchWindowIntoAnchors matches stitchSlidingWindowPoses
+        val keyframeIndices = intArrayOf(0, 1, 2, 3, 4, 5, 6, 7)
+        val chunks = ThermalAlignmentTxt.buildSlidingWindowChunks(keyframeIndices, windowSize = 4, overlap = 2)
+        val nPts = 20 * 16
+        val globalViews = List(8) { kfIdx ->
+            val pArr = FloatArray(nPts * 3)
+            val conf = FloatArray(nPts) { p -> if (p % 11 == 0) 0.1f else 4.0f }
+            val dep = FloatArray(nPts) { 2.5f }
+            for (p in 0 until nPts) {
+                pArr[3 * p] = (((p % 20) - 9.5) * 0.22 + kfIdx * 0.12).toFloat()
+                pArr[3 * p + 1] = (((p / 20) - 7.5) * 0.22).toFloat()
+                pArr[3 * p + 2] = (-2.0 - 0.3 * sin(p * 0.25 + kfIdx)).toFloat()
+            }
+            ThermalGeometryEngine.LoopViMPoseView(dep, conf, FloatArray(9), pArr)
+        }
+        fun invertSim3(view: ThermalGeometryEngine.LoopViMPoseView, s: Double, r: Array<DoubleArray>, t: DoubleArray): ThermalGeometryEngine.LoopViMPoseView {
+            val rt = ThermalGeometryEngine.transpose3(r)
+            val lPts = FloatArray(view.worldPtsGl.size)
+            for (p in 0 until nPts) {
+                val dx = view.worldPtsGl[3 * p] - t[0]
+                val dy = view.worldPtsGl[3 * p + 1] - t[1]
+                val dz = view.worldPtsGl[3 * p + 2] - t[2]
+                lPts[3 * p] = ((rt[0][0] * dx + rt[0][1] * dy + rt[0][2] * dz) / s).toFloat()
+                lPts[3 * p + 1] = ((rt[1][0] * dx + rt[1][1] * dy + rt[1][2] * dz) / s).toFloat()
+                lPts[3 * p + 2] = ((rt[2][0] * dx + rt[2][1] * dy + rt[2][2] * dz) / s).toFloat()
+            }
+            return ThermalGeometryEngine.LoopViMPoseView(
+                FloatArray(nPts) { p -> (view.depth[p] / s).toFloat() },
+                view.conf.copyOf(),
+                FloatArray(9),
+                lPts,
+            )
+        }
+        val win0 = chunks[0].map { globalViews[it] }
+        val win1 = chunks[1].map { invertSim3(globalViews[it], 1.28, ThermalGeometryEngine.eulerRotMat(0.14, -0.22, 0.08), doubleArrayOf(0.5, -0.3, 0.9)) }
+        val win2 = chunks[2].map { invertSim3(globalViews[it], 0.80, ThermalGeometryEngine.eulerRotMat(-0.12, 0.19, -0.06), doubleArrayOf(-0.4, 0.25, 0.7)) }
+        val winOutputs = listOf(win0, win1, win2)
+
+        val batchStitched = ThermalAlignmentTxt.stitchSlidingWindowPoses(chunks, winOutputs, sampleStride = 2)
+        val incAnchors = LinkedHashMap<Int, ThermalGeometryEngine.LoopViMPoseView>()
+        for (m in chunks.indices) {
+            val newly = OutOfCoreFusion.stitchWindowIntoAnchors(chunks[m], winOutputs[m], incAnchors, sampleStride = 2)
+            incAnchors.putAll(newly)
+        }
+
+        assertEquals(batchStitched.size, incAnchors.size)
+        for (kf in keyframeIndices) {
+            val b = assertNotNull(batchStitched[kf])
+            val inc = assertNotNull(incAnchors[kf])
+            for (k in b.worldPtsGl.indices) {
+                assertEquals(b.worldPtsGl[k], inc.worldPtsGl[k], 1e-4f)
+            }
+        }
+    }
 }

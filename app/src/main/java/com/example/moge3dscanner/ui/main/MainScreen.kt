@@ -553,6 +553,7 @@ fun MainScreen(
         when {
             isViewingModel -> {
                 filamentViewerRef.value = null
+                modelGlbBytes = null
                 isViewingModel = false
             }
             isCalibrationMode -> isCalibrationMode = false
@@ -579,6 +580,22 @@ fun MainScreen(
         statusText = "Loading 3D AI Model (${preferredAccelerator.shortLabel})..."
         activeAccelerator = preferredAccelerator.shortLabel
         try {
+            if (modelLoadRetryTick == 0) {
+                val existing = interpreter
+                if (existing != null) {
+                    val switched = withContext(Dispatchers.IO) {
+                        existing.switchAccelerator(preferredAccelerator)
+                    }
+                    if (switched) {
+                        activeAccelerator = existing.activeAccelerator
+                        modelLoadError = null
+                        statusText = if (cameraInstance != null) "Scanning" else "Ready"
+                        return@LaunchedEffect
+                    }
+                }
+            }
+            interpreter?.close()
+            interpreter = null
             val loadedInterpreter = withContext(Dispatchers.IO) {
                 MogeInterpreter(context, preferredAccelerator = preferredAccelerator) { progressMsg ->
                     Handler(Looper.getMainLooper()).post {
@@ -587,7 +604,6 @@ fun MainScreen(
                 }
             }
             if (loadedInterpreter.isReady) {
-                interpreter?.close()
                 interpreter = loadedInterpreter
                 activeAccelerator = loadedInterpreter.activeAccelerator
                 modelLoadError = null
@@ -1032,6 +1048,7 @@ fun MainScreen(
                 },
                 onClose = {
                     filamentViewerRef.value = null
+                    modelGlbBytes = null
                     isViewingModel = false
                 },
             )
@@ -1075,13 +1092,20 @@ private fun selectModeGlbBytes(
     latitude: Double?,
     longitude: Double?,
 ): ByteArray = when (mode) {
-    PointCloudColorMode.FUSED -> triple.fusedGlb ?: exportGlb(triple.fused.first, triple.fused.second, latitude, longitude)
-    PointCloudColorMode.RGB -> triple.rgbGlb ?: exportGlb(triple.rgb.first, triple.rgb.second, latitude, longitude)
-    PointCloudColorMode.THERMAL -> triple.thermalGlb ?: if (triple.thermal.first.isNotEmpty()) {
-        exportGlb(triple.thermal.first, triple.thermal.second, latitude, longitude)
-    } else {
-        triple.fusedGlb ?: exportGlb(triple.fused.first, triple.fused.second, latitude, longitude)
-    }
+    PointCloudColorMode.FUSED ->
+        triple.readGlbBytes(PointCloudColorMode.FUSED)
+            ?: exportGlb(triple.fused.first, triple.fused.second, latitude, longitude)
+    PointCloudColorMode.RGB ->
+        triple.readGlbBytes(PointCloudColorMode.RGB)
+            ?: exportGlb(triple.rgb.first, triple.rgb.second, latitude, longitude)
+    PointCloudColorMode.THERMAL ->
+        triple.readGlbBytes(PointCloudColorMode.THERMAL)
+            ?: if (triple.thermal.first.isNotEmpty()) {
+                exportGlb(triple.thermal.first, triple.thermal.second, latitude, longitude)
+            } else {
+                triple.readGlbBytes(PointCloudColorMode.FUSED)
+                    ?: exportGlb(triple.fused.first, triple.fused.second, latitude, longitude)
+            }
 }
 
 private fun stopRecordingAndExportZip(
@@ -2192,8 +2216,22 @@ private fun handleExportPlyClick(
     latitude: Double?,
     longitude: Double?,
 ) {
-    val radioPly = lastTripleResult?.radiometricPly
-    if (radioPly != null) {
+    val plyFile = lastTripleResult?.radiometricPlyFile?.takeIf { it.isFile }
+    val radioPly = if (plyFile == null) lastTripleResult?.readRadiometricPlyBytes() else null
+    if (plyFile != null) {
+        val ok = StreamingMeshExporter.copyFileToDownloads(
+            context = context,
+            sourceFile = plyFile,
+            displayName = "moge_radiometric_${System.currentTimeMillis()}.ply",
+            mimeType = "application/octet-stream",
+        )
+        val msg = if (ok) {
+            "Radiometric PLY (temperature_c) saved to Downloads!"
+        } else {
+            "Failed to create PLY file."
+        }
+        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+    } else if (radioPly != null) {
         try {
             val contentValues = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, "moge_radiometric_${System.currentTimeMillis()}.ply")
@@ -2250,23 +2288,40 @@ private fun handleExportGlbClick(
     if (lastTripleResult != null) {
         return try {
             val ts = System.currentTimeMillis()
-            val glbFused = lastTripleResult.fusedGlb ?: exportGlb(lastTripleResult.fused.first, lastTripleResult.fused.second, latitude, longitude)
-            val glbRgb = lastTripleResult.rgbGlb ?: exportGlb(lastTripleResult.rgb.first, lastTripleResult.rgb.second, latitude, longitude)
-            val glbThermal = lastTripleResult.thermalGlb ?: if (lastTripleResult.thermal.first.isNotEmpty()) {
-                exportGlb(lastTripleResult.thermal.first, lastTripleResult.thermal.second, latitude, longitude)
-            } else null
-
-            saveSnapshotGlb(context, glbFused, "moge_scan_${ts}_fused.glb")
-            saveSnapshotGlb(context, glbRgb, "moge_scan_${ts}_rgb.glb")
-            if (glbThermal != null) {
-                saveSnapshotGlb(context, glbThermal, "moge_scan_${ts}_thermal.glb")
+            val fusedFile = lastTripleResult.fusedGlbFile?.takeIf { it.isFile }
+            if (fusedFile != null) {
+                StreamingMeshExporter.copyFileToDownloads(context, fusedFile, "moge_scan_${ts}_fused.glb", "model/gltf-binary")
+            } else {
+                val glbFused = lastTripleResult.readGlbBytes(PointCloudColorMode.FUSED)
+                    ?: exportGlb(lastTripleResult.fused.first, lastTripleResult.fused.second, latitude, longitude)
+                saveSnapshotGlb(context, glbFused, "moge_scan_${ts}_fused.glb")
             }
 
-            val activeGlb = when (activeColorMode) {
-                PointCloudColorMode.FUSED -> glbFused
-                PointCloudColorMode.RGB -> glbRgb
-                PointCloudColorMode.THERMAL -> glbThermal ?: glbFused
+            val rgbFile = lastTripleResult.rgbGlbFile?.takeIf { it.isFile }
+            if (rgbFile != null) {
+                StreamingMeshExporter.copyFileToDownloads(context, rgbFile, "moge_scan_${ts}_rgb.glb", "model/gltf-binary")
+            } else {
+                val glbRgb = lastTripleResult.readGlbBytes(PointCloudColorMode.RGB)
+                    ?: exportGlb(lastTripleResult.rgb.first, lastTripleResult.rgb.second, latitude, longitude)
+                saveSnapshotGlb(context, glbRgb, "moge_scan_${ts}_rgb.glb")
             }
+
+            val thermalFile = lastTripleResult.thermalGlbFile?.takeIf { it.isFile }
+            if (thermalFile != null) {
+                StreamingMeshExporter.copyFileToDownloads(context, thermalFile, "moge_scan_${ts}_thermal.glb", "model/gltf-binary")
+            } else {
+                val glbThermal = lastTripleResult.readGlbBytes(PointCloudColorMode.THERMAL)
+                    ?: if (lastTripleResult.thermal.first.isNotEmpty()) {
+                        exportGlb(lastTripleResult.thermal.first, lastTripleResult.thermal.second, latitude, longitude)
+                    } else {
+                        null
+                    }
+                if (glbThermal != null) {
+                    saveSnapshotGlb(context, glbThermal, "moge_scan_${ts}_thermal.glb")
+                }
+            }
+
+            val activeGlb = selectModeGlbBytes(lastTripleResult, activeColorMode, latitude, longitude)
             val gpsTag = if (latitude != null && longitude != null) " (GPS tagged)" else ""
             Toast.makeText(context, "GLBs saved to Downloads!$gpsTag", Toast.LENGTH_SHORT).show()
             activeGlb
@@ -2414,24 +2469,40 @@ private fun handleShutterClick(
         renderer.updatePoints(FloatArray(0), FloatArray(0))
         onClearScanOutputs()
 
-        val preGlb = lastTripleResult?.fusedGlb
-        if (preGlb != null || (lastPositions != null && lastColors != null)) {
+        val preGlbFile = lastTripleResult?.fusedGlbFile?.takeIf { it.isFile }
+        val preTriple = lastTripleResult
+        if (preGlbFile != null || preTriple != null || (lastPositions != null && lastColors != null)) {
             scope.launch(Dispatchers.IO) {
                 try {
-                    val glbData = preGlb ?: exportGlb(lastPositions!!, lastColors!!, latitude, longitude)
-                    val contentValues = ContentValues().apply {
-                        put(MediaStore.MediaColumns.DISPLAY_NAME, "moge_scan_${System.currentTimeMillis()}.glb")
-                        put(MediaStore.MediaColumns.MIME_TYPE, "model/gltf-binary")
-                        put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
-                    }
-                    val resolver = context.contentResolver
-                    val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, contentValues)
-                    if (uri != null) {
-                        resolver.openOutputStream(uri)?.use { outputStream ->
-                            outputStream.write(glbData)
+                    val fileName = "moge_scan_${System.currentTimeMillis()}.glb"
+                    val gpsTag = if (latitude != null && longitude != null) " (GPS tagged)" else ""
+                    val saved = if (preGlbFile != null && preGlbFile.isFile) {
+                        StreamingMeshExporter.copyFileToDownloads(context, preGlbFile, fileName, "model/gltf-binary")
+                    } else {
+                        val glbData = preTriple?.readGlbBytes(PointCloudColorMode.FUSED)
+                            ?: if (preTriple != null) {
+                                exportGlb(preTriple.fused.first, preTriple.fused.second, latitude, longitude)
+                            } else {
+                                exportGlb(lastPositions!!, lastColors!!, latitude, longitude)
+                            }
+                        val contentValues = ContentValues().apply {
+                            put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                            put(MediaStore.MediaColumns.MIME_TYPE, "model/gltf-binary")
+                            put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
                         }
+                        val resolver = context.contentResolver
+                        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, contentValues)
+                        if (uri != null) {
+                            resolver.openOutputStream(uri)?.use { outputStream ->
+                                outputStream.write(glbData)
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (saved) {
                         withContext(Dispatchers.Main) {
-                            val gpsTag = if (latitude != null && longitude != null) " (GPS tagged)" else ""
                             Toast.makeText(context, "Saved previous scan to GLB!$gpsTag", Toast.LENGTH_SHORT).show()
                         }
                     }
