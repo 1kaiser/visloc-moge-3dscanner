@@ -15,18 +15,23 @@ android {
         versionName = "3.0-visloc"
     }
 
-    signingConfigs {
-        create("debugConfig") {
-            storeFile = file("${rootDir}/debug.keystore")
-            storePassword = "android"
-            keyAlias = "androiddebugkey"
-            keyPassword = "android"
+    val customDebugKeystore = file("${rootDir}/debug.keystore")
+    if (customDebugKeystore.exists()) {
+        signingConfigs {
+            create("debugConfig") {
+                storeFile = customDebugKeystore
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
         }
     }
 
     buildTypes {
         debug {
-            signingConfig = signingConfigs.getByName("debugConfig")
+            if (customDebugKeystore.exists()) {
+                signingConfig = signingConfigs.getByName("debugConfig")
+            }
         }
         release {
             isMinifyEnabled = false
@@ -48,6 +53,10 @@ android {
       shaders = false
     }
 
+    testOptions {
+      unitTests.isReturnDefaultValues = true
+    }
+
     packaging {
       resources {
         excludes += "/META-INF/{AL2.0,LGPL2.1}"
@@ -63,6 +72,8 @@ kotlin {
 }
 
 dependencies {
+  implementation(project(":thermal-geometry"))
+
   val composeBom = platform(libs.androidx.compose.bom)
   implementation(composeBom)
   androidTestImplementation(composeBom)
@@ -108,11 +119,9 @@ dependencies {
   implementation("androidx.camera:camera-lifecycle:1.3.1")
   implementation("androidx.camera:camera-view:1.3.1")
 
-  // TensorFlow Lite (Local self-contained jars to bypass manifest namespace collisions)
-  implementation(files("libs/tensorflow-lite-2.14.0.jar"))
-  implementation(files("libs/tensorflow-lite-api-2.14.0.jar"))
-  implementation(files("libs/tensorflow-lite-gpu-2.14.0.jar"))
-  implementation(files("libs/tensorflow-lite-gpu-api-2.14.0.jar"))
+  // Google LiteRT 1.4.2 (runtime 2.22.0, supports TF 2.17+ INT8 MoGe-2 480x640 & LoopViM shards)
+  implementation(libs.litert)
+  implementation(libs.litert.gpu)
 
   // Google Filament (Native PBR Engine, GLB/glTF Loader & Manipulator Orbit Controls)
   val filamentVersion = "1.71.5"

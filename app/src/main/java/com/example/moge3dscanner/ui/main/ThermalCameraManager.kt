@@ -22,6 +22,12 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicReference
 
+data class ThermalFrameSnapshot(
+    val previewBitmap: Bitmap,
+    val rawU16: ShortArray?,
+    val timestampMs: Long,
+)
+
 /**
  * Manages USB thermal camera connections (HT-203U, InfiRay, HIKMICRO UVC devices)
  * using the native Android USB Host API and BulkUvc driver with Celsius processing,
@@ -39,6 +45,7 @@ class ThermalCameraManager(private val context: Context) {
 
     private val latestBitmap = AtomicReference<Bitmap?>(null)
     private val latestRaw = AtomicReference<ShortArray?>(null)
+    private val latestSnapshot = AtomicReference<ThermalFrameSnapshot?>(null)
 
     private val _liveThermalBitmap = mutableStateOf<Bitmap?>(null)
     val liveThermalBitmap: State<Bitmap?> = _liveThermalBitmap
@@ -467,6 +474,7 @@ class ThermalCameraManager(private val context: Context) {
         if (rawData != null) {
             latestRaw.set(rawData)
         }
+        latestSnapshot.set(ThermalFrameSnapshot(copy, rawData, System.currentTimeMillis()))
         mainHandler.post {
             _liveThermalBitmap.value = copy
         }
@@ -486,12 +494,15 @@ class ThermalCameraManager(private val context: Context) {
         stopStreamingInternal()
         latestBitmap.set(null)
         latestRaw.set(null)
+        latestSnapshot.set(null)
         mainHandler.post { _liveThermalBitmap.value = null }
     }
 
     fun captureFrame(): Bitmap? = latestBitmap.get()
 
     fun captureRaw(): ShortArray? = latestRaw.get()
+
+    fun captureSnapshot(): ThermalFrameSnapshot? = latestSnapshot.get()
 
     fun isStreaming(): Boolean = isStreaming
 

@@ -45,9 +45,12 @@ class Filament3DViewer @JvmOverloads constructor(
         Choreographer.getInstance().postFrameCallback(frameCallback)
     }
 
+    private var lastLoadedGlbRef: ByteArray? = null
+
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
         Choreographer.getInstance().removeFrameCallback(frameCallback)
+        lastLoadedGlbRef = null
         modelViewer?.destroyModel()
     }
 
@@ -57,6 +60,8 @@ class Filament3DViewer @JvmOverloads constructor(
     }
 
     fun loadGlbData(glbBytes: ByteArray) {
+        if (glbBytes === lastLoadedGlbRef) return
+        lastLoadedGlbRef = glbBytes
         val buffer = ByteBuffer.wrap(glbBytes)
         modelViewer?.let { viewer ->
             viewer.loadModelGlb(buffer)

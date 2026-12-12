@@ -1,6 +1,7 @@
 package com.example.moge3dscanner.ui.main
 
 import android.content.ContentValues
+import com.example.moge3dscanner.geometry.ThermalGeometryEngine
 import android.content.Context
 import android.graphics.Bitmap
 import android.opengl.GLSurfaceView
@@ -417,14 +418,24 @@ fun MainScreen(
     var lastPositions by remember { mutableStateOf<FloatArray?>(null) }
     var lastColors by remember { mutableStateOf<FloatArray?>(null) }
 
-    // Merging accumulator and state
+    // Merging accumulators and state
     val accumulator = remember { PointCloudAccumulator() }
+    val rgbAccumulator = remember { PointCloudAccumulator() }
+    val thermalAccumulator = remember { PointCloudAccumulator() }
     var isAccumulateEnabled by remember { mutableStateOf(false) }
     var isMultiMode by remember { mutableStateOf(false) }
     var hasFirstFrame by remember { mutableStateOf(false) }
     val firstFrameRotationMatrix = remember { FloatArray(9) }
     val captureRotationMatrix = remember { FloatArray(9) }
     val isMultiModeSnapshot = remember { AtomicBoolean(false) }
+
+    // Multi-scan LoopViM keyframe buffer
+    val multiFrameBufferLock = remember { Any() }
+    val multiFrameBitmaps = remember { ArrayList<Bitmap>() }
+    val multiFrameRawTemps = remember { ArrayList<FloatArray?>() }
+    var bufferedFrameCount by remember { mutableIntStateOf(0) }
+    var isLoopViMMerging by remember { mutableStateOf(false) }
+    var loopViMMergeStatus by remember { mutableStateOf("") }
 
     // Capture/Snapshot states
     var isContinuousScanning by remember { mutableStateOf(false) }
@@ -449,8 +460,13 @@ fun MainScreen(
     val thermalManager = remember { ThermalCameraManager(context) }
     var isThermalEnabled by remember { mutableStateOf(false) }
     var lastThermalBitmap by remember { mutableStateOf<AndroidBitmap?>(null) }
+    val capturedThermalSnapshotRef = remember { java.util.concurrent.atomic.AtomicReference<ThermalFrameSnapshot?>(null) }
 
-    // 4-Corner Perspective Calibration States
+    // Calibrated Radiometric Raw-Thermal (DEPTH_F2_13DOF + F3) & 4-Corner Fallback States
+    var radioSettings by remember { mutableStateOf(ThermalCalibrationManager.getRadiometricSettings(context)) }
+    val radioSettingsRef = remember { java.util.concurrent.atomic.AtomicReference(radioSettings) }
+    LaunchedEffect(radioSettings) { radioSettingsRef.set(radioSettings) }
+
     var isCalibrationMode by remember { mutableStateOf(false) }
     var activeCalibration by remember { mutableStateOf(ThermalCalibrationManager.getActiveCalibration(context)) }
     val activeCalibrationRef = remember { java.util.concurrent.atomic.AtomicReference(activeCalibration) }
@@ -722,10 +738,21 @@ fun MainScreen(
                 fontWeight = FontWeight.Bold,
                 color = Color(0xFF1C1B1F)
             )
+            val archBadge = when (interpreter?.modelArch) {
+                MogeModelArch.MOGE2_VITS_480X640 -> "MoGe-2 480×640"
+                MogeModelArch.MOGE3_672 -> "MoGe-3 672"
+                MogeModelArch.MOGE2_LEGACY_518 -> "MoGe-2 518"
+                null -> "3D POINT CLOUD"
+            }
+            val alignBadge = if (radioSettings.useDepthF2Raw) {
+                if (radioSettings.enableF3Refinement) "F2+F3 RAW" else "F2 RAW"
+            } else {
+                "2D Quad"
+            }
             Text(
-                text = "3D POINT CLOUD • $statusText ($activeAccelerator)",
+                text = "$archBadge • $alignBadge • $statusText ($activeAccelerator)",
                 fontFamily = FontFamily.Monospace,
-                fontSize = 9.sp,
+                fontSize = 8.5.sp,
                 color = if (modelLoadError != null) Color(0xFFD32F2F) else Color(0xFF535358),
                 modifier = if (modelLoadError != null) {
                     Modifier.clickable { modelLoadRetryTick++ }
@@ -762,9 +789,16 @@ fun MainScreen(
                         if (!isMultiMode) {
                             hasFirstFrame = false
                             vislocEngine.resetSession()
-                            // Clear accumulator to start fresh in single scan mode
                             accumulator.clear()
+                            rgbAccumulator.clear()
+                            thermalAccumulator.clear()
+                            synchronized(multiFrameBufferLock) {
+                                multiFrameBitmaps.clear()
+                                multiFrameRawTemps.clear()
+                                bufferedFrameCount = 0
+                            }
                             renderer.updatePoints(FloatArray(0), FloatArray(0))
+                            lastTripleResult = null
                             lastPositions = null
                             lastColors = null
                         }
@@ -913,18 +947,22 @@ fun MainScreen(
                     modifier = Modifier.clickable {
                         isThermalEnabled = !isThermalEnabled
                         if (isThermalEnabled) thermalManager.startStreaming()
-                        else { thermalManager.stopStreaming(); lastThermalBitmap = null }
+                        else {
+                            thermalManager.stopStreaming()
+                            lastThermalBitmap = null
+                            capturedThermalSnapshotRef.set(null)
+                        }
                     }
                 )
             }
-            // Row 4: 4-Corner Perspective Calibration
+            // Row 4: Calibrated Raw Alignment (F2/F3) + 4-Corner Fallback
             Row(
-                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.padding(top = 2.dp)
             ) {
                 Text(
-                    text = if (isCalibrationMode) "🎯  Calibrating..." else "🎯  4-Corner Calibrate",
+                    text = if (isCalibrationMode) "🎯  Calibrating..." else "🎯  4-Corner",
                     fontFamily = FontFamily.Monospace,
                     fontSize = 9.sp,
                     color = if (isCalibrationMode) Color(0xFF00E5FF) else Color(0xFF1A73E8),
@@ -937,6 +975,105 @@ fun MainScreen(
                         isCalibrationMode = !isCalibrationMode
                     }
                 )
+                Text(
+                    text = if (radioSettings.useDepthF2Raw) "✓ F2 Raw3D" else "☐ F2 Raw3D",
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 8.5.sp,
+                    color = if (radioSettings.useDepthF2Raw) Color(0xFF4CAF50) else Color(0xFF956820),
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.clickable {
+                        val updated = radioSettings.copy(useDepthF2Raw = !radioSettings.useDepthF2Raw)
+                        radioSettings = updated
+                        ThermalCalibrationManager.saveRadiometricSettings(context, updated)
+                    }
+                )
+                Text(
+                    text = if (radioSettings.enableF3Refinement) "✓ F3 Edge" else "☐ F3 Edge",
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 8.5.sp,
+                    color = if (radioSettings.enableF3Refinement) Color(0xFF00B8D4) else Color.Gray,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.clickable {
+                        val updated = radioSettings.copy(enableF3Refinement = !radioSettings.enableF3Refinement)
+                        radioSettings = updated
+                        ThermalCalibrationManager.saveRadiometricSettings(context, updated)
+                    }
+                )
+            }
+            // Live Multi-Scan LoopViM Merge trigger
+            if (isMultiMode && (bufferedFrameCount >= 2 || isLoopViMMerging)) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(top = 2.dp)
+                ) {
+                    Text(
+                        text = if (isLoopViMMerging) {
+                            "⏳ $loopViMMergeStatus"
+                        } else {
+                            "⚡ LoopViM Merge ($bufferedFrameCount views)"
+                        },
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (isLoopViMMerging) Color(0xFFFFB300) else Color(0xFF6200EA),
+                        modifier = Modifier
+                            .background(Color.White.copy(alpha = 0.92f), RoundedCornerShape(4.dp))
+                            .border(
+                                1.dp,
+                                if (isLoopViMMerging) Color(0xFFFFB300) else Color(0xFF6200EA),
+                                RoundedCornerShape(4.dp)
+                            )
+                            .clickable(enabled = !isLoopViMMerging && !isProcessingFrame) {
+                                val interp = interpreter?.takeIf { it.isReady } ?: run {
+                                    Toast.makeText(context, "MoGe-2 model is still loading", Toast.LENGTH_SHORT).show()
+                                    return@clickable
+                                }
+                                val (framesSnap, tempsSnap) = synchronized(multiFrameBufferLock) {
+                                    Pair(multiFrameBitmaps.toList(), multiFrameRawTemps.toList())
+                                }
+                                if (framesSnap.size < 2) return@clickable
+                                isLoopViMMerging = true
+                                loopViMMergeStatus = "Starting LoopViM..."
+                                scope.launch {
+                                    val use16 = framesSnap.size > 4
+                                    val merged = DatasetBatchProcessor.runLoopViMLiveMerge(
+                                        context = context,
+                                        orientedFrames = framesSnap,
+                                        rawTempsC = tempsSnap,
+                                        interpreter = interp,
+                                        targetViews = if (use16) 16 else 4,
+                                        loopSteps = if (use16) 24 else 16,
+                                        enableF3 = radioSettingsRef.get().enableF3Refinement,
+                                        exportTag = "multiscan",
+                                        latitude = currentLatitude,
+                                        longitude = currentLongitude,
+                                        onProgress = { _, _, msg ->
+                                            loopViMMergeStatus = msg
+                                        }
+                                    )
+                                    isLoopViMMerging = false
+                                    loopViMMergeStatus = ""
+                                    if (merged != null) {
+                                        lastTripleResult = merged
+                                        val (pos, col) = when (activeColorMode) {
+                                            PointCloudColorMode.FUSED -> merged.fused
+                                            PointCloudColorMode.RGB -> merged.rgb
+                                            PointCloudColorMode.THERMAL -> merged.thermal
+                                        }
+                                        lastPositions = pos
+                                        lastColors = col
+                                        renderer.updatePoints(pos, col)
+                                        glViewRef.value?.requestRender()
+                                        Toast.makeText(context, "✓ ${merged.summaryText ?: "LoopViM merge complete!"}", Toast.LENGTH_LONG).show()
+                                    } else {
+                                        Toast.makeText(context, "LoopViM merge failed — check connection/logs", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            }
+                            .padding(horizontal = 6.dp, vertical = 3.dp)
+                    )
+                }
             }
             // Row 5: 3D Color Mode (Fused / RGB / Thermal)
             if (lastPositions != null || lastTripleResult != null) {
@@ -961,6 +1098,8 @@ fun MainScreen(
                             activeColorMode = PointCloudColorMode.FUSED
                             val triple = lastTripleResult
                             if (triple != null) {
+                                lastPositions = triple.fused.first
+                                lastColors = triple.fused.second
                                 renderer.updatePoints(triple.fused.first, triple.fused.second)
                                 glViewRef.value?.requestRender()
                             }
@@ -976,6 +1115,8 @@ fun MainScreen(
                             activeColorMode = PointCloudColorMode.RGB
                             val triple = lastTripleResult
                             if (triple != null) {
+                                lastPositions = triple.rgb.first
+                                lastColors = triple.rgb.second
                                 renderer.updatePoints(triple.rgb.first, triple.rgb.second)
                                 glViewRef.value?.requestRender()
                             }
@@ -991,6 +1132,8 @@ fun MainScreen(
                             activeColorMode = PointCloudColorMode.THERMAL
                             val triple = lastTripleResult
                             if (triple != null) {
+                                lastPositions = triple.thermal.first
+                                lastColors = triple.thermal.second
                                 renderer.updatePoints(triple.thermal.first, triple.thermal.second)
                                 glViewRef.value?.requestRender()
                             }
@@ -1229,24 +1372,19 @@ fun MainScreen(
                                                 bitmap
                                             }
 
-                                            // Save feeds when snapshot is captured
+                                            // Save feeds when snapshot is captured (atomic thermal preview + raw pair)
                                             val ts = System.currentTimeMillis()
                                             saveSnapshotBitmap(context, rotatedBitmap, "moge_rgb_$ts.png")
-                                            val capturedThermalBmp = if (isThermalEnabled) (lastThermalBitmap ?: thermalManager.captureFrame()) else null
+                                            val thermalSnapshot = if (isThermalEnabled) {
+                                                capturedThermalSnapshotRef.getAndSet(null) ?: thermalManager.captureSnapshot()
+                                            } else null
+                                            val capturedThermalBmp = thermalSnapshot?.previewBitmap
+                                            val capturedThermalRaw = thermalSnapshot?.rawU16
                                             if (capturedThermalBmp != null) {
                                                 saveSnapshotBitmap(context, capturedThermalBmp, "moge_thermal_$ts.png")
-                                                val thermalRaw = thermalManager.captureRaw()
-                                                if (thermalRaw != null) {
-                                                    saveSnapshotRaw(context, thermalRaw, "moge_thermal_$ts.raw")
-                                                }
-                                                // 1. Thermal over 2D frame (perspective homography registered)
-                                                val fused2D = ThermalCalibrationManager.createFusedColorBitmap(
-                                                    rgbBitmap = rotatedBitmap,
-                                                    thermalBitmap = capturedThermalBmp,
-                                                    calibration = activeCalibrationRef.get(),
-                                                    alpha = 1.0f
-                                                )
-                                                saveSnapshotBitmap(context, fused2D, "moge_fused_$ts.png")
+                                            }
+                                            if (capturedThermalRaw != null) {
+                                                saveSnapshotRaw(context, capturedThermalRaw, "moge_thermal_$ts.raw")
                                             }
 
                                             val R_i = synchronized(captureRotationMatrix) { captureRotationMatrix.clone() }
@@ -1258,10 +1396,12 @@ fun MainScreen(
                                                 val dir = currentDatasetDirRef.get()
                                                 if (dir != null) {
                                                     val frameIndex = datasetFrameCountRef.getAndIncrement()
-                                                    val thermalBmp = if (isThermalEnabled) (lastThermalBitmap ?: thermalManager.captureFrame()) else null
-                                                    val thermalRaw = if (isThermalEnabled) thermalManager.captureRaw() else null
-                                                    saveDatasetFrame(context, dir, frameIndex, rotatedBitmap, thermalBmp, thermalRaw, FloatArray(0), R_rel)
-                                                    writeStateFile(dir, frameIndex + 1, 518, 518)
+                                                    saveDatasetFrame(
+                                                        context, dir, frameIndex,
+                                                        rotatedBitmap, capturedThermalBmp, capturedThermalRaw,
+                                                        FloatArray(0), R_rel
+                                                    )
+                                                    writeStateFile(dir, frameIndex + 1, 640, 480)
                                                 }
                                                 Handler(Looper.getMainLooper()).post {
                                                     isProcessingFrame = false
@@ -1273,98 +1413,271 @@ fun MainScreen(
                                                     Handler(Looper.getMainLooper()).post {
                                                         isProcessingFrame = true
                                                     }
-                                                    val thermalBmp = capturedThermalBmp ?: if (isThermalEnabled) lastThermalBitmap else null
-                                                    val fusedColorBitmap = if (thermalBmp != null) {
-                                                        ThermalCalibrationManager.createFusedColorBitmap(
-                                                            rgbBitmap = rotatedBitmap,
-                                                            thermalBitmap = thermalBmp,
-                                                            calibration = activeCalibrationRef.get(),
-                                                            alpha = 1.0f
+                                                    val activeRadio = radioSettingsRef.get()
+                                                    val orientedRgb = MogeInterpreter.orientRgbToCalibratedLandscape(
+                                                        rotatedBitmap,
+                                                        rotatePortraitCcw = activeRadio.rotatePortraitRgbCcw,
+                                                    )
+                                                    val dense = model.runDenseInference(orientedRgb)
+                                                    if (dense != null) {
+                                                        val unproj = ThermalGeometryEngine.safeUnprojectMoGeGltf(
+                                                            points = dense.pointsRaw,
+                                                            normal = dense.normals,
+                                                            mask = dense.mask,
+                                                            metricScale = dense.metricScale,
+                                                            rgbU8 = dense.rgbU8,
+                                                            h = dense.outHeight,
+                                                            w = dense.outWidth,
+                                                            alreadyMetric = dense.alreadyMetric,
                                                         )
-                                                    } else {
-                                                        rotatedBitmap
-                                                    }
-                                                    val pureThermalColorBitmap = if (thermalBmp != null) {
-                                                        ThermalCalibrationManager.createPureThermalColorBitmap(
-                                                            width = rotatedBitmap.width,
-                                                            height = rotatedBitmap.height,
-                                                            thermalBitmap = thermalBmp,
-                                                            calibration = activeCalibrationRef.get()
-                                                        )
-                                                    } else {
-                                                        rotatedBitmap
-                                                    }
-                                                    val result = model.runInferenceWithColor(rotatedBitmap, fusedColorBitmap, stride = 4)
-                                                    if (result != null) {
-                                                        val positions = result.first
-                                                        val fusedColors = result.second
-                                                        val rgbColors = model.sampleColors(rotatedBitmap, stride = 4)
-                                                        val thermalColors = model.sampleColors(pureThermalColorBitmap, stride = 4)
-
-                                                        val numPoints = positions.size / 3
-                                                        val glPositions = FloatArray(positions.size)
-                                                        for (j in 0 until numPoints) {
-                                                            glPositions[j * 3]     =  positions[j * 3]
-                                                            glPositions[j * 3 + 1] = -positions[j * 3 + 1]
-                                                            glPositions[j * 3 + 2] = -positions[j * 3 + 2]
-                                                        }
-
-                                                        // Execute visloc-rs Forster IMU Pre-Integration + KLT + VIBA2 6-DoF Pose Fusion
-                                                        val kfState = vislocEngine.processKeyframeCapture(
-                                                            rgbBitmap = rotatedBitmap,
-                                                            rawPositions = positions,
-                                                            rRelWorld = R_rel
-                                                        )
-
-                                                        if (isMultiModeSnapshot.get() || isContinuousScanning) {
-                                                            val s = kfState.scaleFactor
-                                                            val tx = kfState.pWb[0]
-                                                            val ty = kfState.pWb[1]
-                                                            val tz = kfState.pWb[2]
-                                                            for (j in 0 until numPoints) {
-                                                                rotatePoint3x3(glPositions, j * 3, R_rel)
-                                                                glPositions[j * 3]     = glPositions[j * 3] * s + tx
-                                                                glPositions[j * 3 + 1] = glPositions[j * 3 + 1] * s + ty
-                                                                glPositions[j * 3 + 2] = glPositions[j * 3 + 2] * s + tz
-                                                            }
-                                                        }
-
-                                                        val (prunedThermalPos, prunedThermalCol) = ThermalCalibrationManager.filterPointsInsideQuad(
-                                                            positions = glPositions,
-                                                            colors = thermalColors,
-                                                            stride = 4,
-                                                            isMoge3 = model.isMoge3,
-                                                            calibration = activeCalibrationRef.get()
-                                                        )
-
-                                                        val triple = TripleReconstructionResult(
-                                                            fused = Pair(glPositions.clone(), fusedColors.clone()),
-                                                            rgb = Pair(glPositions.clone(), rgbColors.clone()),
-                                                            thermal = Pair(prunedThermalPos, prunedThermalCol)
-                                                        )
-
-                                                        // Export triple 3D GLBs (Fused, Pure Thermal, Pure RGB) to Downloads
-                                                        if (!isContinuousScanning) {
-                                                            val lat = currentLatitude
-                                                            val lon = currentLongitude
-                                                            val glbFused = exportGlb(glPositions, fusedColors, lat, lon)
-                                                            val glbThermal = exportGlb(prunedThermalPos, prunedThermalCol, lat, lon)
-                                                            val glbRgb = exportGlb(glPositions, rgbColors, lat, lon)
-
-                                                            saveSnapshotGlb(context, glbFused, "moge_scan_${ts}_fused.glb")
-                                                            saveSnapshotGlb(context, glbThermal, "moge_scan_${ts}_thermal.glb")
-                                                            saveSnapshotGlb(context, glbRgb, "moge_scan_${ts}_rgb.glb")
-                                                            saveSnapshotText(context, vislocEngine.viBundleAdjuster.exportTumTrajectory(), "visloc_trajectory_${ts}.tum")
-                                                        }
+                                                        val rawTempC = if (activeRadio.useDepthF2Raw && capturedThermalRaw != null) {
+                                                            runCatching { ThermalGeometryEngine.parseRawThermalShorts(capturedThermalRaw).tempC }.getOrNull()
+                                                        } else null
 
                                                         val accumulate = isContinuousScanning || isMultiModeSnapshot.get()
-                                                        accumulator.addFrame(glPositions, fusedColors, accumulate)
-                                                        val (mergedPositions, mergedColors) = accumulator.getPositionsAndColors()
-                                                        Handler(Looper.getMainLooper()).post {
-                                                            lastTripleResult = triple
-                                                            lastPositions = mergedPositions
-                                                            lastColors = mergedColors
-                                                            renderer.updatePoints(mergedPositions, mergedColors)
+                                                        val previewStride = if (accumulate) 4 else 2
+
+                                                        if (rawTempC != null || capturedThermalBmp == null) {
+                                                            val sv = ThermalGeometryEngine.projectSingleViewThermal(
+                                                                view = unproj,
+                                                                rawTempC = rawTempC,
+                                                                stride = previewStride,
+                                                                enableF3 = activeRadio.enableF3Refinement,
+                                                                rgbCalib = activeRadio.rgbCalib,
+                                                                baseCalib = activeRadio.depthF2,
+                                                            )
+                                                            if (rawTempC != null) {
+                                                                val fused2DBmp = ThermalCalibrationManager.rgbU8ToBitmap(
+                                                                    sv.fused2DRgbU8,
+                                                                    dense.outWidth,
+                                                                    dense.outHeight,
+                                                                )
+                                                                saveSnapshotBitmap(context, fused2DBmp, "moge_fused_$ts.png")
+                                                            }
+
+                                                            val kltBmp = MogeInterpreter.cropResizeToExactSize(
+                                                                orientedRgb,
+                                                                dense.outWidth,
+                                                                dense.outHeight,
+                                                            )
+                                                            val kfState = vislocEngine.processKeyframeCapture(
+                                                                rgbBitmap = kltBmp,
+                                                                rawPositions = sv.rawCvPositions,
+                                                                rRelWorld = R_rel,
+                                                            )
+
+                                                            val glPositions = sv.glPositions.clone()
+                                                            val thPositions = sv.thermalOnlyPositions.clone()
+                                                            if (accumulate) {
+                                                                val s = kfState.scaleFactor
+                                                                val tx = kfState.pWb[0]
+                                                                val ty = kfState.pWb[1]
+                                                                val tz = kfState.pWb[2]
+                                                                for (j in 0 until glPositions.size / 3) {
+                                                                    rotatePoint3x3(glPositions, j * 3, R_rel)
+                                                                    glPositions[j * 3] = glPositions[j * 3] * s + tx
+                                                                    glPositions[j * 3 + 1] = glPositions[j * 3 + 1] * s + ty
+                                                                    glPositions[j * 3 + 2] = glPositions[j * 3 + 2] * s + tz
+                                                                }
+                                                                for (j in 0 until thPositions.size / 3) {
+                                                                    rotatePoint3x3(thPositions, j * 3, R_rel)
+                                                                    thPositions[j * 3] = thPositions[j * 3] * s + tx
+                                                                    thPositions[j * 3 + 1] = thPositions[j * 3 + 1] * s + ty
+                                                                    thPositions[j * 3 + 2] = thPositions[j * 3 + 2] * s + tz
+                                                                }
+                                                            }
+
+                                                            accumulator.addFrame(glPositions, sv.fusedColorsFloat, accumulate)
+                                                            rgbAccumulator.addFrame(glPositions, sv.rgbColorsFloat, accumulate)
+                                                            thermalAccumulator.addFrame(thPositions, sv.thermalOnlyColorsFloat, accumulate)
+
+                                                            val mergedFused = accumulator.getPositionsAndColors()
+                                                            val mergedRgb = rgbAccumulator.getPositionsAndColors()
+                                                            val mergedThermal = thermalAccumulator.getPositionsAndColors()
+
+                                                            if (!isContinuousScanning && isMultiModeSnapshot.get()) {
+                                                                val countNow = synchronized(multiFrameBufferLock) {
+                                                                    if (multiFrameBitmaps.size >= 16) {
+                                                                        multiFrameBitmaps.removeAt(0)
+                                                                        multiFrameRawTemps.removeAt(0)
+                                                                    }
+                                                                    multiFrameBitmaps.add(orientedRgb.copy(Bitmap.Config.ARGB_8888, false))
+                                                                    multiFrameRawTemps.add(rawTempC)
+                                                                    multiFrameBitmaps.size
+                                                                }
+                                                                Handler(Looper.getMainLooper()).post {
+                                                                    bufferedFrameCount = countNow
+                                                                }
+                                                            }
+
+                                                            val lat = currentLatitude
+                                                            val lon = currentLongitude
+                                                            val triple = if (!accumulate) {
+                                                                val m = sv.mesh
+                                                                val glbFused = ThermalGeometryEngine.exportMeshToGlb(
+                                                                    m.positions, m.colorsFusedU8, m.indicesRgb, m.normals,
+                                                                    nodeName = "MoGe2FusedMesh", latitude = lat, longitude = lon,
+                                                                )
+                                                                val glbRgb = ThermalGeometryEngine.exportMeshToGlb(
+                                                                    m.positions, m.colorsRgbU8, m.indicesRgb, m.normals,
+                                                                    nodeName = "MoGe2RgbMesh", latitude = lat, longitude = lon,
+                                                                )
+                                                                val glbThermal = if (m.thOnlyIndices.isNotEmpty()) {
+                                                                    ThermalGeometryEngine.exportMeshToGlb(
+                                                                        m.thOnlyPositions, m.thOnlyColorsU8, m.thOnlyIndices, m.thOnlyNormals,
+                                                                        nodeName = "MoGe2ThermalOnlyMesh", latitude = lat, longitude = lon,
+                                                                    )
+                                                                } else null
+                                                                val plyBytes = if (rawTempC != null) {
+                                                                    ThermalGeometryEngine.exportRadiometricPly(
+                                                                        m.positions, m.colorsThermalU8, m.tempC,
+                                                                        latitude = lat, longitude = lon,
+                                                                    )
+                                                                } else null
+
+                                                                saveSnapshotGlb(context, glbFused, "moge_scan_${ts}_fused.glb")
+                                                                saveSnapshotGlb(context, glbRgb, "moge_scan_${ts}_rgb.glb")
+                                                                if (glbThermal != null) {
+                                                                    saveSnapshotGlb(context, glbThermal, "moge_scan_${ts}_thermal.glb")
+                                                                }
+                                                                if (plyBytes != null) {
+                                                                    saveSnapshotGlb(context, plyBytes, "moge_scan_${ts}_radiometric.ply")
+                                                                }
+                                                                saveSnapshotText(context, vislocEngine.viBundleAdjuster.exportTumTrajectory(), "visloc_trajectory_${ts}.tum")
+
+                                                                TripleReconstructionResult(
+                                                                    fused = mergedFused,
+                                                                    rgb = mergedRgb,
+                                                                    thermal = mergedThermal,
+                                                                    fusedGlb = glbFused,
+                                                                    rgbGlb = glbRgb,
+                                                                    thermalGlb = glbThermal,
+                                                                    radiometricPly = plyBytes,
+                                                                    summaryText = if (rawTempC != null) {
+                                                                        "Cov ${m.stats.coveragePct}% • ${m.stats.tLo}..${m.stats.tHi}°C"
+                                                                    } else null,
+                                                                )
+                                                            } else {
+                                                                if (!isContinuousScanning) {
+                                                                    saveSnapshotGlb(context, exportGlb(mergedFused.first, mergedFused.second, lat, lon), "moge_scan_${ts}_fused.glb")
+                                                                    saveSnapshotGlb(context, exportGlb(mergedRgb.first, mergedRgb.second, lat, lon), "moge_scan_${ts}_rgb.glb")
+                                                                    if (mergedThermal.first.isNotEmpty()) {
+                                                                        saveSnapshotGlb(context, exportGlb(mergedThermal.first, mergedThermal.second, lat, lon), "moge_scan_${ts}_thermal.glb")
+                                                                    }
+                                                                    saveSnapshotText(context, vislocEngine.viBundleAdjuster.exportTumTrajectory(), "visloc_trajectory_${ts}.tum")
+                                                                }
+                                                                TripleReconstructionResult(
+                                                                    fused = mergedFused,
+                                                                    rgb = mergedRgb,
+                                                                    thermal = mergedThermal,
+                                                                )
+                                                            }
+
+                                                            val (dispPos, dispCol) = when (activeColorMode) {
+                                                                PointCloudColorMode.FUSED -> triple.fused
+                                                                PointCloudColorMode.RGB -> triple.rgb
+                                                                PointCloudColorMode.THERMAL -> triple.thermal
+                                                            }
+                                                            Handler(Looper.getMainLooper()).post {
+                                                                lastTripleResult = triple
+                                                                lastPositions = dispPos
+                                                                lastColors = dispCol
+                                                                renderer.updatePoints(dispPos, dispCol)
+                                                            }
+                                                        } else {
+                                                            // Legacy 2D 4-corner homography fallback when F2 Raw3D disabled or .raw unavailable
+                                                            val rawCal = activeCalibrationRef.get()
+                                                            val fusedColorBitmapRaw = ThermalCalibrationManager.createFusedColorBitmap(
+                                                                rgbBitmap = rotatedBitmap,
+                                                                thermalBitmap = capturedThermalBmp,
+                                                                calibration = rawCal,
+                                                                alpha = 1.0f,
+                                                            )
+                                                            saveSnapshotBitmap(context, fusedColorBitmapRaw, "moge_fused_$ts.png")
+                                                            val pureThermalColorBitmapRaw = ThermalCalibrationManager.createPureThermalColorBitmap(
+                                                                width = rotatedBitmap.width,
+                                                                height = rotatedBitmap.height,
+                                                                thermalBitmap = capturedThermalBmp,
+                                                                calibration = rawCal,
+                                                            )
+                                                            val wasRotatedCcw = orientedRgb !== rotatedBitmap
+                                                            val fusedColorBitmap = if (wasRotatedCcw) MogeInterpreter.orientRgbToCalibratedLandscape(fusedColorBitmapRaw, true) else fusedColorBitmapRaw
+                                                            val pureThermalColorBitmap = if (wasRotatedCcw) MogeInterpreter.orientRgbToCalibratedLandscape(pureThermalColorBitmapRaw, true) else pureThermalColorBitmapRaw
+                                                            val effectiveCal = if (wasRotatedCcw) ThermalCalibrationManager.rotateQuadCcw90(rawCal) else rawCal
+
+                                                            val result = model.runInferenceWithColor(orientedRgb, fusedColorBitmap, stride = 4)
+                                                            if (result != null) {
+                                                                val positions = result.first
+                                                                val fusedColors = result.second
+                                                                val rgbColors = model.sampleColors(orientedRgb, stride = 4)
+                                                                val thermalColors = model.sampleColors(pureThermalColorBitmap, stride = 4)
+
+                                                                val numPoints = positions.size / 3
+                                                                val glPositions = FloatArray(positions.size)
+                                                                for (j in 0 until numPoints) {
+                                                                    glPositions[j * 3] = positions[j * 3]
+                                                                    glPositions[j * 3 + 1] = -positions[j * 3 + 1]
+                                                                    glPositions[j * 3 + 2] = -positions[j * 3 + 2]
+                                                                }
+
+                                                                val kltBmp = MogeInterpreter.cropResizeToExactSize(orientedRgb, model.outputWidth, model.outputHeight)
+                                                                val kfState = vislocEngine.processKeyframeCapture(
+                                                                    rgbBitmap = kltBmp,
+                                                                    rawPositions = positions,
+                                                                    rRelWorld = R_rel,
+                                                                )
+                                                                if (accumulate) {
+                                                                    val s = kfState.scaleFactor
+                                                                    val tx = kfState.pWb[0]; val ty = kfState.pWb[1]; val tz = kfState.pWb[2]
+                                                                    for (j in 0 until numPoints) {
+                                                                        rotatePoint3x3(glPositions, j * 3, R_rel)
+                                                                        glPositions[j * 3] = glPositions[j * 3] * s + tx
+                                                                        glPositions[j * 3 + 1] = glPositions[j * 3 + 1] * s + ty
+                                                                        glPositions[j * 3 + 2] = glPositions[j * 3 + 2] * s + tz
+                                                                    }
+                                                                }
+                                                                val (prunedThermalPos, prunedThermalCol) = ThermalCalibrationManager.filterPointsInsideQuad(
+                                                                    positions = glPositions,
+                                                                    colors = thermalColors,
+                                                                    stride = 4,
+                                                                    isMoge3 = model.isMoge3,
+                                                                    calibration = effectiveCal,
+                                                                    outW = model.outputWidth,
+                                                                    outH = model.outputHeight,
+                                                                )
+                                                                accumulator.addFrame(glPositions, fusedColors, accumulate)
+                                                                rgbAccumulator.addFrame(glPositions, rgbColors, accumulate)
+                                                                thermalAccumulator.addFrame(prunedThermalPos, prunedThermalCol, accumulate)
+
+                                                                val mergedFused = accumulator.getPositionsAndColors()
+                                                                val mergedRgb = rgbAccumulator.getPositionsAndColors()
+                                                                val mergedThermal = thermalAccumulator.getPositionsAndColors()
+
+                                                                if (!isContinuousScanning) {
+                                                                    val lat = currentLatitude; val lon = currentLongitude
+                                                                    saveSnapshotGlb(context, exportGlb(mergedFused.first, mergedFused.second, lat, lon), "moge_scan_${ts}_fused.glb")
+                                                                    saveSnapshotGlb(context, exportGlb(mergedThermal.first, mergedThermal.second, lat, lon), "moge_scan_${ts}_thermal.glb")
+                                                                    saveSnapshotGlb(context, exportGlb(mergedRgb.first, mergedRgb.second, lat, lon), "moge_scan_${ts}_rgb.glb")
+                                                                    saveSnapshotText(context, vislocEngine.viBundleAdjuster.exportTumTrajectory(), "visloc_trajectory_${ts}.tum")
+                                                                }
+
+                                                                val triple = TripleReconstructionResult(
+                                                                    fused = mergedFused,
+                                                                    rgb = mergedRgb,
+                                                                    thermal = mergedThermal,
+                                                                )
+                                                                val (dispPos, dispCol) = when (activeColorMode) {
+                                                                    PointCloudColorMode.FUSED -> triple.fused
+                                                                    PointCloudColorMode.RGB -> triple.rgb
+                                                                    PointCloudColorMode.THERMAL -> triple.thermal
+                                                                }
+                                                                Handler(Looper.getMainLooper()).post {
+                                                                    lastTripleResult = triple
+                                                                    lastPositions = dispPos
+                                                                    lastColors = dispCol
+                                                                    renderer.updatePoints(dispPos, dispCol)
+                                                                }
+                                                            }
                                                         }
                                                     }
                                                     Log.d("Analyzer", "Finished inference: setting isProcessingFrame = false")
@@ -1522,9 +1835,28 @@ fun MainScreen(
                     .background(Color.White)
                     .border(1.5.dp, Color.Black, RoundedCornerShape(16.dp))
                     .clickable {
+                        val radioPly = lastTripleResult?.radiometricPly
                         val positions = lastPositions
                         val colors = lastColors
-                        if (positions != null && colors != null) {
+                        if (radioPly != null) {
+                            try {
+                                val contentValues = ContentValues().apply {
+                                    put(MediaStore.MediaColumns.DISPLAY_NAME, "moge_radiometric_${System.currentTimeMillis()}.ply")
+                                    put(MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream")
+                                    put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                                }
+                                val resolver = context.contentResolver
+                                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, contentValues)
+                                if (uri != null) {
+                                    resolver.openOutputStream(uri)?.use { it.write(radioPly) }
+                                    Toast.makeText(context, "Radiometric PLY (temperature_c) saved to Downloads!", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    Toast.makeText(context, "Failed to create PLY file.", Toast.LENGTH_SHORT).show()
+                                }
+                            } catch (e: Exception) {
+                                Toast.makeText(context, "Export error: ${e.message}", Toast.LENGTH_SHORT).show()
+                            }
+                        } else if (positions != null && colors != null) {
                             try {
                                 val plyData = exportPly(positions, colors, currentLatitude, currentLongitude)
                                 val contentValues = ContentValues().apply {
@@ -1577,23 +1909,27 @@ fun MainScreen(
                         if (triple != null) {
                             try {
                                 val ts = System.currentTimeMillis()
-                                val glbFused = exportGlb(triple.fused.first, triple.fused.second, currentLatitude, currentLongitude)
-                                val glbThermal = exportGlb(triple.thermal.first, triple.thermal.second, currentLatitude, currentLongitude)
-                                val glbRgb = exportGlb(triple.rgb.first, triple.rgb.second, currentLatitude, currentLongitude)
+                                val glbFused = triple.fusedGlb ?: exportGlb(triple.fused.first, triple.fused.second, currentLatitude, currentLongitude)
+                                val glbRgb = triple.rgbGlb ?: exportGlb(triple.rgb.first, triple.rgb.second, currentLatitude, currentLongitude)
+                                val glbThermal = triple.thermalGlb ?: if (triple.thermal.first.isNotEmpty()) {
+                                    exportGlb(triple.thermal.first, triple.thermal.second, currentLatitude, currentLongitude)
+                                } else null
 
                                 saveSnapshotGlb(context, glbFused, "moge_scan_${ts}_fused.glb")
-                                saveSnapshotGlb(context, glbThermal, "moge_scan_${ts}_thermal.glb")
                                 saveSnapshotGlb(context, glbRgb, "moge_scan_${ts}_rgb.glb")
+                                if (glbThermal != null) {
+                                    saveSnapshotGlb(context, glbThermal, "moge_scan_${ts}_thermal.glb")
+                                }
 
                                 val activeGlb = when (activeColorMode) {
                                     PointCloudColorMode.FUSED -> glbFused
                                     PointCloudColorMode.RGB -> glbRgb
-                                    PointCloudColorMode.THERMAL -> glbThermal
+                                    PointCloudColorMode.THERMAL -> glbThermal ?: glbFused
                                 }
                                 modelGlbBytes = activeGlb
                                 isViewingModel = true
                                 val gpsTag = if (currentLatitude != null && currentLongitude != null) " (GPS tagged)" else ""
-                                Toast.makeText(context, "Triple GLBs (Fused, Thermal, RGB) saved to Downloads!$gpsTag", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(context, "GLBs saved to Downloads!$gpsTag", Toast.LENGTH_SHORT).show()
                             } catch (e: Exception) {
                                 Toast.makeText(context, "Export error: ${e.message}", Toast.LENGTH_SHORT).show()
                             }
@@ -1686,6 +2022,7 @@ fun MainScreen(
 
                         val positions = lastPositions
                         val colors = lastColors
+                        val prevTriple = lastTripleResult
                         val isMulti = isMultiMode
                         isMultiModeSnapshot.set(isMulti)
 
@@ -1716,7 +2053,7 @@ fun MainScreen(
                                 val dir = java.io.File(baseDir, "dataset_${System.currentTimeMillis()}").apply { mkdirs() }
                                 currentDatasetDirRef.set(dir)
                                 datasetFrameCountRef.set(0)
-                                writeStateFile(dir, 0, 518, 518)
+                                writeStateFile(dir, 0, 640, 480)
                                 writeRotationFile(dir, 0f)
                                 val cal = activeCalibrationRef.get()
                                 try {
@@ -1728,9 +2065,13 @@ fun MainScreen(
                             }
                         }
 
-                        // 2. Capture thermal frame if enabled
+                        // 2. Capture atomic thermal preview + raw buffer if enabled
                         if (isThermalEnabled) {
-                            lastThermalBitmap = thermalManager.captureFrame()
+                            val snap = thermalManager.captureSnapshot()
+                            capturedThermalSnapshotRef.set(snap)
+                            lastThermalBitmap = snap?.previewBitmap ?: thermalManager.captureFrame()
+                        } else {
+                            capturedThermalSnapshotRef.set(null)
                         }
 
                         // 3. Trigger new snapshot
@@ -1740,15 +2081,24 @@ fun MainScreen(
                         // 3. Handle single vs multi mode clearing and auto-export
                         if (!isMulti) {
                             accumulator.clear()
+                            rgbAccumulator.clear()
+                            thermalAccumulator.clear()
+                            synchronized(multiFrameBufferLock) {
+                                multiFrameBitmaps.clear()
+                                multiFrameRawTemps.clear()
+                                bufferedFrameCount = 0
+                            }
                             vislocEngine.resetSession()
                             renderer.updatePoints(FloatArray(0), FloatArray(0))
+                            lastTripleResult = null
                             lastPositions = null
                             lastColors = null
 
-                            if (positions != null && colors != null) {
+                            val preGlb = prevTriple?.fusedGlb
+                            if (preGlb != null || (positions != null && colors != null)) {
                                 scope.launch(Dispatchers.IO) {
                                     try {
-                                        val glbData = exportGlb(positions, colors, currentLatitude, currentLongitude)
+                                        val glbData = preGlb ?: exportGlb(positions!!, colors!!, currentLatitude, currentLongitude)
                                         val contentValues = ContentValues().apply {
                                             put(MediaStore.MediaColumns.DISPLAY_NAME, "moge_scan_${System.currentTimeMillis()}.glb")
                                             put(MediaStore.MediaColumns.MIME_TYPE, "model/gltf-binary")
@@ -1840,7 +2190,7 @@ fun MainScreen(
                                     activeColorMode = PointCloudColorMode.FUSED
                                     val triple = lastTripleResult
                                     if (triple != null) {
-                                        modelGlbBytes = exportGlb(triple.fused.first, triple.fused.second)
+                                        modelGlbBytes = triple.fusedGlb ?: exportGlb(triple.fused.first, triple.fused.second, currentLatitude, currentLongitude)
                                     }
                                 }
                             )
@@ -1854,7 +2204,7 @@ fun MainScreen(
                                     activeColorMode = PointCloudColorMode.RGB
                                     val triple = lastTripleResult
                                     if (triple != null) {
-                                        modelGlbBytes = exportGlb(triple.rgb.first, triple.rgb.second)
+                                        modelGlbBytes = triple.rgbGlb ?: exportGlb(triple.rgb.first, triple.rgb.second, currentLatitude, currentLongitude)
                                     }
                                 }
                             )
@@ -1868,7 +2218,11 @@ fun MainScreen(
                                     activeColorMode = PointCloudColorMode.THERMAL
                                     val triple = lastTripleResult
                                     if (triple != null) {
-                                        modelGlbBytes = exportGlb(triple.thermal.first, triple.thermal.second)
+                                        modelGlbBytes = triple.thermalGlb ?: if (triple.thermal.first.isNotEmpty()) {
+                                            exportGlb(triple.thermal.first, triple.thermal.second, currentLatitude, currentLongitude)
+                                        } else {
+                                            triple.fusedGlb ?: exportGlb(triple.fused.first, triple.fused.second, currentLatitude, currentLongitude)
+                                        }
                                     }
                                 }
                             )
@@ -1894,6 +2248,8 @@ fun MainScreen(
         if (isDatasetProcessorOpen) {
             DatasetProcessorDialog(
                 interpreter = interpreter,
+                latitude = currentLatitude,
+                longitude = currentLongitude,
                 onModelReconstructed = { tripleResult ->
                     lastTripleResult = tripleResult
                     val (positions, colors) = when (activeColorMode) {

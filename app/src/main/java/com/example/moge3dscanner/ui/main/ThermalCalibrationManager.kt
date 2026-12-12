@@ -1,6 +1,7 @@
 package com.example.moge3dscanner.ui.main
 
 import android.content.ContentValues
+import com.example.moge3dscanner.geometry.ThermalGeometryEngine
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -75,12 +76,110 @@ data class ThermalCalibration(
     }
 }
 
+data class RadiometricAlignmentSettings(
+    val useDepthF2Raw: Boolean = true,
+    val enableF3Refinement: Boolean = true,
+    val rotatePortraitRgbCcw: Boolean = true,
+    val rgbCalib: ThermalGeometryEngine.RgbCalibration = ThermalGeometryEngine.RgbCalibration(),
+    val depthF2: ThermalGeometryEngine.DepthF2Calibration = ThermalGeometryEngine.DepthF2Calibration(),
+) {
+    fun toJson(): String {
+        val json = JSONObject()
+        json.put("use_depth_f2_raw", useDepthF2Raw)
+        json.put("enable_f3_refinement", enableF3Refinement)
+        json.put("rotate_portrait_rgb_ccw", rotatePortraitRgbCcw)
+        json.put("rgb_fx", rgbCalib.fx)
+        json.put("rgb_cx", rgbCalib.cx)
+        json.put("rgb_cy", rgbCalib.cy)
+        json.put("rgb_k1", rgbCalib.k1)
+        val p9Arr = org.json.JSONArray()
+        depthF2.params9.forEach { p9Arr.put(it) }
+        val d4Arr = org.json.JSONArray()
+        depthF2.dist4.forEach { d4Arr.put(it) }
+        json.put("depth_f2_params9", p9Arr)
+        json.put("depth_f2_dist4", d4Arr)
+        return json.toString(2)
+    }
+
+    companion object {
+        fun fromJson(jsonStr: String): RadiometricAlignmentSettings? {
+            return try {
+                val json = JSONObject(jsonStr)
+                val defaults = RadiometricAlignmentSettings()
+                val rgbCalib = ThermalGeometryEngine.RgbCalibration(
+                    fx = json.optDouble("rgb_fx", defaults.rgbCalib.fx),
+                    cx = json.optDouble("rgb_cx", defaults.rgbCalib.cx),
+                    cy = json.optDouble("rgb_cy", defaults.rgbCalib.cy),
+                    k1 = json.optDouble("rgb_k1", defaults.rgbCalib.k1),
+                )
+                val p9Json = json.optJSONArray("depth_f2_params9")
+                val params9 = if (p9Json != null && p9Json.length() == 9) {
+                    DoubleArray(9) { i -> p9Json.getDouble(i) }
+                } else {
+                    defaults.depthF2.params9
+                }
+                val d4Json = json.optJSONArray("depth_f2_dist4")
+                val dist4 = if (d4Json != null && d4Json.length() == 4) {
+                    DoubleArray(4) { i -> d4Json.getDouble(i) }
+                } else {
+                    defaults.depthF2.dist4
+                }
+                RadiometricAlignmentSettings(
+                    useDepthF2Raw = json.optBoolean("use_depth_f2_raw", true),
+                    enableF3Refinement = json.optBoolean("enable_f3_refinement", true),
+                    rotatePortraitRgbCcw = json.optBoolean("rotate_portrait_rgb_ccw", true),
+                    rgbCalib = rgbCalib,
+                    depthF2 = ThermalGeometryEngine.DepthF2Calibration(params9, dist4),
+                )
+            } catch (e: Exception) {
+                Log.e("ThermalCalibration", "Failed to parse radiometric settings JSON", e)
+                null
+            }
+        }
+    }
+}
+
 object ThermalCalibrationManager {
     private const val PREFS_NAME = "moge_thermal_calibration_v2"
     private const val KEY_ACTIVE_CALIBRATION = "active_calibration_json"
+    private const val KEY_RADIOMETRIC_SETTINGS = "active_radiometric_settings_v1"
     private const val TAG = "ThermalCalibration"
 
     private var cachedCalibration: ThermalCalibration? = null
+    private var cachedRadiometricSettings: RadiometricAlignmentSettings? = null
+
+    fun getRadiometricSettings(context: Context): RadiometricAlignmentSettings {
+        cachedRadiometricSettings?.let { return it }
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val jsonStr = prefs.getString(KEY_RADIOMETRIC_SETTINGS, null)
+        if (jsonStr != null) {
+            RadiometricAlignmentSettings.fromJson(jsonStr)?.let {
+                cachedRadiometricSettings = it
+                return it
+            }
+        }
+        val defaults = RadiometricAlignmentSettings()
+        cachedRadiometricSettings = defaults
+        return defaults
+    }
+
+    fun saveRadiometricSettings(context: Context, settings: RadiometricAlignmentSettings) {
+        cachedRadiometricSettings = settings
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putString(KEY_RADIOMETRIC_SETTINGS, settings.toJson()).apply()
+    }
+
+    fun rgbU8ToBitmap(rgbU8: ByteArray, width: Int, height: Int): Bitmap {
+        val n = width * height
+        val px = IntArray(n)
+        for (i in 0 until n) {
+            val r = rgbU8[3 * i].toInt() and 0xFF
+            val g = rgbU8[3 * i + 1].toInt() and 0xFF
+            val b = rgbU8[3 * i + 2].toInt() and 0xFF
+            px[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+        }
+        return Bitmap.createBitmap(px, width, height, Bitmap.Config.ARGB_8888)
+    }
 
     fun getActiveCalibration(context: Context): ThermalCalibration {
         cachedCalibration?.let { return it }
@@ -261,6 +360,14 @@ object ThermalCalibrationManager {
         return pureThermal
     }
 
+    fun rotateQuadCcw90(calibration: ThermalCalibration): ThermalCalibration =
+        calibration.copy(
+            cornerA = Pair(calibration.cornerA.second, 1f - calibration.cornerA.first),
+            cornerB = Pair(calibration.cornerB.second, 1f - calibration.cornerB.first),
+            cornerC = Pair(calibration.cornerC.second, 1f - calibration.cornerC.first),
+            cornerD = Pair(calibration.cornerD.second, 1f - calibration.cornerD.first),
+        )
+
     /**
      * Filters a dense 3D point cloud and corresponding color buffer so that only points
      * lying strictly within the calibrated 4-corner perspective quad ABCD are retained.
@@ -270,10 +377,11 @@ object ThermalCalibrationManager {
         colors: FloatArray,
         stride: Int,
         isMoge3: Boolean,
-        calibration: ThermalCalibration
+        calibration: ThermalCalibration,
+        outW: Int = if (isMoge3) 672 else 518,
+        outH: Int = if (isMoge3) 672 else 518,
     ): Pair<FloatArray, FloatArray> {
-        val outDim = if (isMoge3) 672 else 518
-        val stepsX = (outDim + stride - 1) / stride
+        val stepsX = (outW + stride - 1) / stride
         val numPoints = positions.size / 3
 
         val corners = arrayOf(
@@ -288,8 +396,8 @@ object ThermalCalibrationManager {
         for (j in 0 until numPoints) {
             val gridX = j % stepsX
             val gridY = j / stepsX
-            val u = (gridX * stride).toFloat() / outDim
-            val v = (gridY * stride).toFloat() / outDim
+            val u = (gridX * stride).toFloat() / outW
+            val v = (gridY * stride).toFloat() / outH
 
             var allPos = true
             var allNeg = true

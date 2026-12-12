@@ -29,22 +29,34 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * Dialog allowing users to select recorded RGB+Thermal datasets
- * and execute offline batch MoGe depth reconstruction and 3D point cloud generation.
+ * Dialog allowing users to select recorded RGB + Raw Thermal datasets and run either:
+ * - LoopViM (S=4 or S=16) + MoGe-2 multi-view panoramic merge + DEPTH_F2_13DOF/F3 raw thermal fusion
+ * - Sequential IMU + MoGe-2 reconstruction
  */
 @Composable
 fun DatasetProcessorDialog(
     interpreter: MogeInterpreter?,
+    latitude: Double? = null,
+    longitude: Double? = null,
     onModelReconstructed: (TripleReconstructionResult) -> Unit,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var datasets by remember { mutableStateOf(DatasetBatchProcessor.listDatasets(context)) }
+    val datasets by remember { mutableStateOf(DatasetBatchProcessor.listDatasets(context)) }
     var selectedDataset by remember { mutableStateOf<DatasetItem?>(datasets.firstOrNull()) }
+    var selectedEngine by remember { mutableStateOf(BatchMergeEngine.LOOPVIM_MOGE2) }
+    var targetViews by remember { mutableIntStateOf(4) }
+    var loopSteps by remember { mutableIntStateOf(16) }
+    var enableF3 by remember { mutableStateOf(true) }
+
     var isProcessing by remember { mutableStateOf(false) }
     var progressText by remember { mutableStateOf("") }
     var progressFraction by remember { mutableFloatStateOf(0f) }
+
+    val shardsCached = remember(targetViews, isProcessing) {
+        LoopViMInterpreter.areShardsCached(context, use16Views = targetViews == 16)
+    }
 
     Dialog(onDismissRequest = { if (!isProcessing) onDismiss() }) {
         Card(
@@ -59,16 +71,15 @@ fun DatasetProcessorDialog(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                // Header
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "⚡ POST-PROCESS DATASET",
+                        text = "⚡ MERGE & POST-PROCESS",
                         fontFamily = FontFamily.Monospace,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold,
@@ -83,12 +94,116 @@ fun DatasetProcessorDialog(
                     }
                 }
 
-                Text(
-                    text = "Select a recorded RGB + Thermal dataset to compute metric depth maps and generate the merged 3D Point Cloud:",
-                    fontSize = 10.sp,
-                    color = Color.White.copy(alpha = 0.8f),
-                    fontFamily = FontFamily.Monospace
-                )
+                // Engine Selector
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    EngineChip(
+                        label = "LoopViM + MoGe-2",
+                        selected = selectedEngine == BatchMergeEngine.LOOPVIM_MOGE2,
+                        enabled = !isProcessing,
+                        modifier = Modifier.weight(1f),
+                        onClick = { selectedEngine = BatchMergeEngine.LOOPVIM_MOGE2 }
+                    )
+                    EngineChip(
+                        label = "IMU Sequential",
+                        selected = selectedEngine == BatchMergeEngine.VISLOC_IMU,
+                        enabled = !isProcessing,
+                        modifier = Modifier.weight(1f),
+                        onClick = { selectedEngine = BatchMergeEngine.VISLOC_IMU }
+                    )
+                }
+
+                // LoopViM Parameters
+                if (selectedEngine == BatchMergeEngine.LOOPVIM_MOGE2) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Color(0xFF141518), RoundedCornerShape(8.dp))
+                            .border(1.dp, Color(0xFF2B2D36), RoundedCornerShape(8.dp))
+                            .padding(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Views:", fontFamily = FontFamily.Monospace, fontSize = 9.sp, color = Color.Gray)
+                            EngineChip(
+                                label = "4-View Fast",
+                                selected = targetViews == 4,
+                                enabled = !isProcessing,
+                                onClick = {
+                                    targetViews = 4
+                                    if (loopSteps == 24) loopSteps = 16
+                                }
+                            )
+                            EngineChip(
+                                label = "16-View Pano",
+                                selected = targetViews == 16,
+                                enabled = !isProcessing,
+                                onClick = {
+                                    targetViews = 16
+                                    if (loopSteps < 16) loopSteps = 24
+                                }
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Steps:", fontFamily = FontFamily.Monospace, fontSize = 9.sp, color = Color.Gray)
+                            listOf(8, 16, 24).forEach { r ->
+                                EngineChip(
+                                    label = "R=$r",
+                                    selected = loopSteps == r,
+                                    enabled = !isProcessing,
+                                    onClick = { loopSteps = r }
+                                )
+                            }
+                            Spacer(Modifier.weight(1f))
+                            EngineChip(
+                                label = if (enableF3) "✓ F3 Edge" else "☐ F3 Edge",
+                                selected = enableF3,
+                                enabled = !isProcessing,
+                                onClick = { enableF3 = !enableF3 }
+                            )
+                        }
+                        Text(
+                            text = if (shardsCached) {
+                                "✓ LoopViM S=$targetViews shards cached locally"
+                            } else {
+                                val mb = if (targetViews == 16) "~156 MB" else "~141 MB"
+                                "↓ LoopViM S=$targetViews shards auto-download ($mb on first run)"
+                            },
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 8.5.sp,
+                            color = if (shardsCached) Color(0xFF69F0AE) else Color(0xFFFFCA28)
+                        )
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "DEPTH_F2_13DOF raw thermal + IMU .mat",
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 9.sp,
+                            color = Color.White.copy(alpha = 0.75f)
+                        )
+                        EngineChip(
+                            label = if (enableF3) "✓ F3 Edge" else "☐ F3 Edge",
+                            selected = enableF3,
+                            enabled = !isProcessing,
+                            onClick = { enableF3 = !enableF3 }
+                        )
+                    }
+                }
 
                 if (datasets.isEmpty()) {
                     Box(
@@ -110,13 +225,13 @@ fun DatasetProcessorDialog(
                     LazyColumn(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 180.dp),
+                            .heightIn(max = 165.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         items(datasets) { item ->
                             val isSelected = (item.name == selectedDataset?.name)
                             val dateStr = SimpleDateFormat("MMM dd HH:mm", Locale.US).format(Date(item.timestamp))
-                            
+
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -138,10 +253,20 @@ fun DatasetProcessorDialog(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    Icon(Icons.Default.Folder, contentDescription = null, tint = if (isSelected) Color(0xFF00E5FF) else Color.Gray, modifier = Modifier.size(18.dp))
+                                    Icon(
+                                        Icons.Default.Folder,
+                                        contentDescription = null,
+                                        tint = if (isSelected) Color(0xFF00E5FF) else Color.Gray,
+                                        modifier = Modifier.size(18.dp)
+                                    )
                                     Column {
                                         Text(item.name, fontFamily = FontFamily.Monospace, fontSize = 10.sp, fontWeight = FontWeight.Bold, color = Color.White)
-                                        Text("$dateStr • ${item.frameCount} frames", fontFamily = FontFamily.Monospace, fontSize = 8.sp, color = Color.Gray)
+                                        Text(
+                                            "$dateStr • ${item.frameCount} RGB • ${item.rawThermalCount} RAW",
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 8.sp,
+                                            color = Color.Gray
+                                        )
                                     }
                                 }
                             }
@@ -149,7 +274,6 @@ fun DatasetProcessorDialog(
                     }
                 }
 
-                // Processing Progress Bar
                 if (isProcessing) {
                     Column(
                         modifier = Modifier
@@ -173,7 +297,6 @@ fun DatasetProcessorDialog(
                     }
                 }
 
-                // Action Buttons
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.End,
@@ -183,18 +306,28 @@ fun DatasetProcessorDialog(
                         onClick = {
                             val target = selectedDataset ?: return@Button
                             val interp = interpreter?.takeIf { it.isReady } ?: run {
-                                Toast.makeText(context, "3D AI Model is still loading — please wait", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(context, "MoGe-2 AI Model is still loading — please wait", Toast.LENGTH_SHORT).show()
                                 return@Button
                             }
                             isProcessing = true
                             progressFraction = 0f
-                            progressText = "Starting batch processing..."
+                            progressText = "Starting reconstruction..."
 
                             scope.launch {
+                                val options = BatchProcessingOptions(
+                                    engine = selectedEngine,
+                                    targetViews = targetViews,
+                                    loopSteps = loopSteps,
+                                    enableF3 = enableF3,
+                                    rotatePortraitRgbCcw = true,
+                                )
                                 val result = DatasetBatchProcessor.processDataset(
                                     context = context,
                                     datasetItem = target,
                                     interpreter = interp,
+                                    options = options,
+                                    latitude = latitude,
+                                    longitude = longitude,
                                     onProgress = { cur, tot, status ->
                                         progressFraction = cur.toFloat() / tot.coerceAtLeast(1)
                                         progressText = status
@@ -202,7 +335,8 @@ fun DatasetProcessorDialog(
                                 )
                                 isProcessing = false
                                 if (result != null) {
-                                    Toast.makeText(context, "✓ Reconstructed 3 Models (Fused, RGB, Thermal) & Exported!", Toast.LENGTH_LONG).show()
+                                    val msg = result.summaryText ?: "Reconstructed Fused, RGB & Thermal models!"
+                                    Toast.makeText(context, "✓ $msg", Toast.LENGTH_LONG).show()
                                     onModelReconstructed(result)
                                     onDismiss()
                                 } else {
@@ -227,5 +361,38 @@ fun DatasetProcessorDialog(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun EngineChip(
+    label: String,
+    selected: Boolean,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .background(
+                if (selected) Color(0xFF00E5FF).copy(alpha = 0.2f) else Color(0xFF1D1F26),
+                RoundedCornerShape(6.dp)
+            )
+            .border(
+                1.dp,
+                if (selected) Color(0xFF00E5FF) else Color(0xFF333642),
+                RoundedCornerShape(6.dp)
+            )
+            .clickable(enabled = enabled) { onClick() }
+            .padding(horizontal = 8.dp, vertical = 5.dp)
+    ) {
+        Text(
+            text = label,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 9.sp,
+            fontWeight = FontWeight.Bold,
+            color = if (selected) Color(0xFF00E5FF) else Color.White.copy(alpha = 0.75f)
+        )
     }
 }
